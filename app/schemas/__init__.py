@@ -11,6 +11,12 @@ from app.schemas.billing import (
     RefundRequest,
     RefundResponse,
 )
+from app.schemas.customer import (
+    CustomerCreate,
+    CustomerResponse,
+    CustomerUpdate,
+    CustomerUpdateSelf,
+)
 from app.schemas.role import (
     PermissionResponse,
     RoleCreate,
@@ -30,6 +36,10 @@ from app.schemas.ticket import (
 __all__ = [
     "LoginRequest",
     "TokenResponse",
+    "CustomerCreate",
+    "CustomerUpdate",
+    "CustomerUpdateSelf",
+    "CustomerResponse",
     "PermissionResponse",
     "RoleCreate",
     "RoleUpdate",

@@ -41,6 +41,7 @@ async def list_or_search_tickets(
     query: Optional[str] = Query(None, description="Case-insensitive search on title/description"),
     status_filter: Optional[str] = Query(None, alias="status", description="Filter by status"),
     priority_filter: Optional[str] = Query(None, alias="priority", description="Filter by priority"),
+    category_filter: Optional[str] = Query(None, alias="category", description="Filter by category"),
     limit: int = Query(10, ge=1, le=50),
     offset: int = Query(0, ge=0),
     current_user: UserContext = Depends(get_current_user),
@@ -61,6 +62,8 @@ async def list_or_search_tickets(
         stmt = stmt.where(Ticket.status == status_filter.lower())
     if priority_filter:
         stmt = stmt.where(Ticket.priority == priority_filter.lower())
+    if category_filter:
+        stmt = stmt.where(Ticket.category.ilike(category_filter.strip()))
     if query:
         search_pattern = f"%{query.strip()}%"
         stmt = stmt.where(

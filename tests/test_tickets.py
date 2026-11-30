@@ -37,6 +37,17 @@ async def test_support_agent_lists_all_org_tickets(client: AsyncClient, bob_head
 
 
 @pytest.mark.asyncio
+async def test_support_agent_filters_tickets_by_category(client: AsyncClient, bob_headers: dict[str, str]) -> None:
+    """Support agents can filter tickets by category (matching MCP search_tickets tool)."""
+    response = await client.get("/tickets", params={"category": "billing"}, headers=bob_headers)
+    assert response.status_code == 200
+    tickets = response.json()
+    assert len(tickets) > 0
+    for t in tickets:
+        assert t["category"].lower() == "billing"
+
+
+@pytest.mark.asyncio
 async def test_cross_tenant_isolation_ticket_access(client: AsyncClient, dave_headers: dict[str, str]) -> None:
     """Negative Test: Org B Admin (Dave) cannot view Org A tickets (must return 404 Not Found)."""
     response = await client.get(f"/tickets/{CHARLIE_TICKET_ID}", headers=dave_headers)
