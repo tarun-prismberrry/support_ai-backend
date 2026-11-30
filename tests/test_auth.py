@@ -70,6 +70,23 @@ async def test_auth_me_customer_charlie(client: AsyncClient, charlie_headers: di
 
 
 @pytest.mark.asyncio
+async def test_auth_me_agent_bob(client: AsyncClient, bob_headers: dict[str, str]) -> None:
+    """Bob (/auth/me) must resolve as Support_Agent with all 8 operational permissions."""
+    response = await client.get("/auth/me", headers=bob_headers)
+    assert response.status_code == 200
+    data = response.json()
+    assert data["email"] == "bob@orga.com"
+    assert data["role"] == "Support_Agent"
+    expected_perms = {
+        "ticket.read:org", "ticket.write:org", "ticket.status:update",
+        "ticket.note:read", "ticket.note:write", "refund.issue",
+        "kb.read:public", "kb.read:internal_staff",
+    }
+    assert set(data["permissions"]) == expected_perms
+    assert set(data["authorized_kb_tiers"]) == {"public", "internal_staff"}
+
+
+@pytest.mark.asyncio
 async def test_redis_user_session_cache_aside(client: AsyncClient, alice_headers: dict[str, str]) -> None:
     """Verifies that /auth/me caches user profile in Redis with TTL and purges on invalidation."""
     redis_client = get_redis_client()

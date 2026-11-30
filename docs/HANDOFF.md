@@ -74,19 +74,27 @@ curl -X GET http://localhost:8000/api/v1/auth/me \
 **Response:**
 ```json
 {
+  "id": "bbbbbbb1-1111-1111-1111-111111111111",
   "user_id": "bbbbbbb1-1111-1111-1111-111111111111",
+  "email": "bob@orga.com",
+  "full_name": "Bob Agent",
   "org_id": "11111111-1111-1111-1111-111111111111",
-  "role_name": "Support_Agent",
+  "customer_id": null,
+  "role": "Support_Agent",
   "permissions": [
-    "ticket.read:all",
-    "ticket.write:all",
+    "ticket.read:org",
+    "ticket.write:org",
+    "ticket.status:update",
     "ticket.note:read",
     "ticket.note:write",
+    "refund.issue",
     "kb.read:public",
-    "kb.read:internal",
-    "refund.issue"
+    "kb.read:internal_staff"
   ],
-  "authorized_kb_tiers": ["public", "internal_staff"]
+  "authorized_kb_tiers": [
+    "public",
+    "internal_staff"
+  ]
 }
 ```
 

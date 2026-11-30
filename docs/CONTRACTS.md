@@ -98,24 +98,49 @@ Code authorization checks **permissions, never role names**:
 - `role.manage`
 - `*` (Full administrative wildcard)
 
-### B. Dynamic Roles Table
+### B. Dynamic RBAC Relational Schema (3NF)
+
+Dynamic RBAC is implemented using a normalized 3-table architecture:
+1. `permissions`: Canonical catalog of system actions.
+2. `roles`: Dynamic roles defined per organization tenant.
+3. `role_permissions`: Composite primary key junction table mapping Many-to-Many assignments.
+
 ```sql
+-- 1. Canonical Permissions Catalog
+CREATE TABLE permissions (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    slug VARCHAR(64) NOT NULL UNIQUE,
+    name VARCHAR(128) NOT NULL,
+    category VARCHAR(32) NOT NULL,
+    description TEXT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX ix_permissions_category ON permissions (category);
+
+-- 2. Dynamic Roles Scoped to Tenant
 CREATE TABLE roles (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     org_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
     name VARCHAR(64) NOT NULL,
     description TEXT NULL,
     is_system BOOLEAN NOT NULL DEFAULT FALSE,
-    permissions JSONB NOT NULL DEFAULT '[]'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT uq_org_role_name UNIQUE (org_id, name)
 );
+
+-- 3. Role-Permission Junction Table (M:N)
+CREATE TABLE role_permissions (
+    role_id UUID NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+    permission_id UUID NOT NULL REFERENCES permissions(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (role_id, permission_id)
+);
 ```
 
 ### C. Onboarding & Seeding Rules
-1. **Production:** When a company onboarded, exactly ONE initial `super-admin` role is created (`is_system = TRUE`, `permissions = ["*"]`). The account owner can create, edit, or delete custom roles.
-2. **Local Development / Testing:** Default test roles (`Org_Admin`, `Support_Agent`, `End_Customer`) are seeded per organization for test automation.
+1. **Production:** When a company is onboarded, exactly ONE initial `super-admin` role is created (`is_system = TRUE`) and linked to the `*` wildcard permission in `role_permissions`. The account owner can create, edit, or delete custom roles and assign/revoke permission mappings.
+2. **Local Development / Testing:** Default test roles (`Org_Admin`, `Support_Agent`, `End_Customer`) are seeded per organization and mapped to canonical permissions in `role_permissions` for test automation.
 
 ---
 
