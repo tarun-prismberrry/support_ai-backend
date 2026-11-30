@@ -21,6 +21,7 @@ from app.api.v1.auth import router as auth_router
 from app.api.v1.health import router as health_router
 from app.api.v1.invoices import router as invoices_router
 from app.api.v1.notes import router as notes_router
+from app.api.v1.roles import router as roles_router
 from app.api.v1.tickets import router as tickets_router
 
 settings = get_settings()
@@ -109,6 +110,7 @@ def create_app() -> FastAPI:
     api_v1.include_router(tickets_router)
     api_v1.include_router(notes_router)
     api_v1.include_router(invoices_router)
+    api_v1.include_router(roles_router)
     application.include_router(api_v1)
 
     application.include_router(health_router)
@@ -116,6 +118,7 @@ def create_app() -> FastAPI:
     application.include_router(tickets_router)
     application.include_router(notes_router)
     application.include_router(invoices_router)
+    application.include_router(roles_router)
     return application
 
 
