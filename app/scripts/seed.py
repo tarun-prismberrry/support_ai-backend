@@ -17,7 +17,7 @@ from decimal import Decimal
 import random
 import uuid
 
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import async_session_factory
@@ -26,7 +26,7 @@ from app.core.security import hash_password
 from app.models.audit import AuditLog
 from app.models.billing import Invoice
 from app.models.rag import KnowledgeBaseArticle
-from app.models.tenant import Organization, Role
+from app.models.tenant import Organization, Permission, Role, RolePermission
 from app.models.ticket import Ticket, TicketMessage, TicketNote
 from app.models.user import Customer, User
 
@@ -125,9 +125,43 @@ async def seed_database() -> None:
         await db.flush()
 
         # ---------------------------------------------------------------------
-        # 3. Seed Roles (CONTRACTS.md Section 4)
+        # 3. Seed Canonical Permissions and Dynamic RBAC Roles
         # ---------------------------------------------------------------------
-        print("🔑 Seeding Dynamic RBAC Roles...")
+        print("🔑 Seeding Permissions and Dynamic RBAC Roles...")
+
+        canonical_perms_def = [
+            ("*", "Wildcard Access", "admin", "Full administrative wildcard privileges across all services"),
+            ("ticket.read:org", "Read All Org Tickets", "tickets", "View all support tickets within the organization"),
+            ("ticket.read:own", "Read Own Tickets", "tickets", "View support tickets submitted by caller"),
+            ("ticket.write:org", "Manage All Org Tickets", "tickets", "Create or edit tickets across the organization"),
+            ("ticket.write:own", "Manage Own Tickets", "tickets", "Create or edit tickets submitted by caller"),
+            ("ticket.status:update", "Update Ticket Status", "tickets", "Transition ticket lifecycle state"),
+            ("ticket.note:read", "Read Private Staff Notes", "tickets", "Read internal whispers on tickets"),
+            ("ticket.note:write", "Write Private Staff Notes", "tickets", "Create internal whispers on tickets"),
+            ("refund.issue", "Issue Invoices / Refunds", "billing", "Execute financial refunds and invoice management"),
+            ("kb.read:public", "Read Public KB", "kb", "Access tier for public knowledge base articles"),
+            ("kb.read:internal_staff", "Read Internal Staff KB", "kb", "Access tier for internal staff knowledge base articles"),
+            ("kb.read:admin_only", "Read Admin KB", "kb", "Access tier for administrative knowledge base articles"),
+            ("role.manage", "Manage Roles & Permissions", "roles", "Create, edit, and assign custom tenant roles"),
+        ]
+
+        # Query existing permissions or insert missing
+        existing_perms_res = await db.execute(select(Permission))
+        existing_perms = {p.slug: p for p in existing_perms_res.scalars().all()}
+
+        for slug, name, cat, desc in canonical_perms_def:
+            if slug not in existing_perms:
+                perm = Permission(
+                    id=uuid.uuid5(uuid.NAMESPACE_DNS, f"perm-{slug}"),
+                    slug=slug,
+                    name=name,
+                    category=cat,
+                    description=desc,
+                )
+                db.add(perm)
+                existing_perms[slug] = perm
+
+        await db.flush()
 
         admin_perms = ["*"]
         agent_perms = [
@@ -141,43 +175,55 @@ async def seed_database() -> None:
             id=uuid.uuid5(uuid.NAMESPACE_DNS, "role-orga-admin"),
             org_id=ORG_A_ID, name="Org_Admin",
             description="Full administrative privileges", is_system=True,
-            permissions=admin_perms,
         )
         role_orga_agent = Role(
             id=uuid.uuid5(uuid.NAMESPACE_DNS, "role-orga-agent"),
             org_id=ORG_A_ID, name="Support_Agent",
             description="Ticket triage, notes, and internal KB access", is_system=True,
-            permissions=agent_perms,
         )
         role_orga_customer = Role(
             id=uuid.uuid5(uuid.NAMESPACE_DNS, "role-orga-customer"),
             org_id=ORG_A_ID, name="End_Customer",
             description="Own tickets and public KB only", is_system=True,
-            permissions=customer_perms,
         )
         role_orgb_admin = Role(
             id=uuid.uuid5(uuid.NAMESPACE_DNS, "role-orgb-admin"),
             org_id=ORG_B_ID, name="Org_Admin",
             description="Full administrative privileges", is_system=True,
-            permissions=admin_perms,
         )
         role_orgb_agent = Role(
             id=uuid.uuid5(uuid.NAMESPACE_DNS, "role-orgb-agent"),
             org_id=ORG_B_ID, name="Support_Agent",
             description="Support agent for Organization B", is_system=True,
-            permissions=agent_perms,
         )
         role_orgb_customer = Role(
             id=uuid.uuid5(uuid.NAMESPACE_DNS, "role-orgb-customer"),
             org_id=ORG_B_ID, name="End_Customer",
             description="Own tickets and public KB only", is_system=True,
-            permissions=customer_perms,
         )
 
         db.add_all([
             role_orga_admin, role_orga_agent, role_orga_customer,
             role_orgb_admin, role_orgb_agent, role_orgb_customer,
         ])
+        await db.flush()
+
+        # Link roles to permissions via RolePermission junction table
+        role_assignments = [
+            (role_orga_admin, admin_perms),
+            (role_orga_agent, agent_perms),
+            (role_orga_customer, customer_perms),
+            (role_orgb_admin, admin_perms),
+            (role_orgb_agent, agent_perms),
+            (role_orgb_customer, customer_perms),
+        ]
+        for role_obj, perm_slugs in role_assignments:
+            for s in perm_slugs:
+                db.add(RolePermission(
+                    role_id=role_obj.id,
+                    permission_id=existing_perms[s].id,
+                ))
+
         await db.flush()
 
         # ---------------------------------------------------------------------

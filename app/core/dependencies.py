@@ -19,6 +19,7 @@ from app.core.config import get_settings
 from app.core.database import get_db, set_db_tenant_context
 from app.core.redis import get_redis_client
 from app.core.security import decode_access_token
+from app.models.tenant import Role
 from app.models.user import User
 
 settings = get_settings()
@@ -129,7 +130,10 @@ async def get_current_user(
     # 2. Cache Miss: Query PostgreSQL with preloaded role and customer profiles
     stmt = (
         select(User)
-        .options(selectinload(User.role), selectinload(User.customer))
+        .options(
+            selectinload(User.role).selectinload(Role.permissions),
+            selectinload(User.customer),
+        )
         .where(User.id == user_uuid)
     )
     result = await db.execute(stmt)
@@ -158,7 +162,9 @@ async def get_current_user(
     # Set PostgreSQL Row-Level Security (RLS) tenant context on this transaction!
     await set_db_tenant_context(db, user.org_id)
 
-    permissions: list[str] = user.role.permissions or []
+    permissions: list[str] = (
+        [p.slug for p in user.role.permissions] if user.role and user.role.permissions else []
+    )
     customer_id = user.customer.id if user.customer else None
 
     user_context = UserContext(
