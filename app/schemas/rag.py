@@ -119,7 +119,19 @@ class KnowledgeBaseSearchRequest(BaseModel):
         None,
         description="Optional tier filter (must still fall within caller's authorized_kb_tiers)",
     )
-    limit: int = Field(default=5, ge=1, le=50, description="Maximum number of chunks to return")
+    limit: int = Field(default=5, ge=1, le=50, description="Maximum number of primary chunks to return")
+    min_similarity: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Optional minimum cosine similarity threshold in [0.0, 1.0] (disabled by default)",
+    )
+    sibling_window: int = Field(
+        default=0,
+        ge=0,
+        le=3,
+        description="Optional prev/next chunk expansion window around matched hits (0 disables expansion)",
+    )
 
     @field_validator("query_embedding")
     @classmethod
@@ -131,6 +143,8 @@ class KnowledgeBaseSearchRequest(BaseModel):
         has_text = bool(self.query and self.query.strip())
         if not has_text and self.query_embedding is None:
             raise ValueError("Provide at least one of 'query' or 'query_embedding'")
+        if self.min_similarity is not None and self.query_embedding is None:
+            raise ValueError("'min_similarity' requires 'query_embedding'")
         return self
 
 
@@ -146,6 +160,10 @@ class KnowledgeBaseSearchResultItem(BaseModel):
     similarity_score: Optional[float] = Field(
         None,
         description="Cosine similarity score in [-1, 1] when query_embedding is provided",
+    )
+    is_sibling: bool = Field(
+        default=False,
+        description="True when chunk was included via sibling_window expansion rather than primary match",
     )
 
 

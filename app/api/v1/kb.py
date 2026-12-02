@@ -10,7 +10,7 @@ from typing import Any, Optional
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import delete, or_, select
+from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
@@ -101,6 +101,89 @@ async def list_kb_articles(
     return list(result.scalars().all())
 
 
+def _to_search_result_item(
+    article: KnowledgeBaseArticle,
+    similarity_score: Optional[float],
+    *,
+    is_sibling: bool = False,
+) -> KnowledgeBaseSearchResultItem:
+    """Serialize a KnowledgeBaseArticle into a canonical search result item."""
+    return KnowledgeBaseSearchResultItem(
+        id=article.id,
+        document_id=article.document_id,
+        chunk_index=article.chunk_index,
+        title=article.title,
+        content=article.content,
+        access_level=article.access_level,
+        similarity_score=similarity_score,
+        is_sibling=is_sibling,
+    )
+
+
+async def _expand_sibling_chunks(
+    db: AsyncSession,
+    primary_hits: list[tuple[KnowledgeBaseArticle, Optional[float]]],
+    org_id: uuid.UUID,
+    allowed_tiers: list[str],
+    sibling_window: int,
+) -> list[KnowledgeBaseSearchResultItem]:
+    """
+    Optionally expand primary search hits with adjacent chunks [chunk_index - w, chunk_index + w]
+    from the same document while strictly preserving tenant and access-tier authorization.
+    """
+    if sibling_window <= 0 or not primary_hits:
+        return [_to_search_result_item(article, score) for article, score in primary_hits]
+
+    range_conditions = [
+        and_(
+            KnowledgeBaseArticle.document_id == article.document_id,
+            KnowledgeBaseArticle.chunk_index >= max(0, article.chunk_index - sibling_window),
+            KnowledgeBaseArticle.chunk_index <= article.chunk_index + sibling_window,
+        )
+        for article, _ in primary_hits
+    ]
+
+    sibling_stmt = (
+        select(KnowledgeBaseArticle)
+        .where(
+            KnowledgeBaseArticle.org_id == org_id,
+            KnowledgeBaseArticle.access_level.in_(allowed_tiers),
+            or_(*range_conditions),
+        )
+        .order_by(KnowledgeBaseArticle.document_id.asc(), KnowledgeBaseArticle.chunk_index.asc())
+    )
+    sibling_rows = list((await db.execute(sibling_stmt)).scalars().all())
+
+    primary_scores: dict[uuid.UUID, Optional[float]] = {
+        article.id: score for article, score in primary_hits
+    }
+    by_doc: dict[uuid.UUID, list[KnowledgeBaseArticle]] = {}
+    for row in sibling_rows:
+        by_doc.setdefault(row.document_id, []).append(row)
+
+    ordered_items: list[KnowledgeBaseSearchResultItem] = []
+    emitted_ids: set[uuid.UUID] = set()
+
+    for hit_article, _ in primary_hits:
+        min_idx = max(0, hit_article.chunk_index - sibling_window)
+        max_idx = hit_article.chunk_index + sibling_window
+        for candidate in by_doc.get(hit_article.document_id, []):
+            if candidate.id in emitted_ids:
+                continue
+            if min_idx <= candidate.chunk_index <= max_idx:
+                emitted_ids.add(candidate.id)
+                is_primary = candidate.id in primary_scores
+                ordered_items.append(
+                    _to_search_result_item(
+                        candidate,
+                        primary_scores.get(candidate.id),
+                        is_sibling=not is_primary,
+                    )
+                )
+
+    return ordered_items
+
+
 @router.post(
     "/search",
     response_model=KnowledgeBaseSearchResponse,
@@ -114,6 +197,7 @@ async def search_kb_articles(
     """
     Semantic pgvector search (or keyword fallback) matching CONTRACTS.md Section 5 (retrieve_kb).
     Enforces WHERE org_id = caller.org_id AND access_level IN authorized_kb_tiers.
+    Supports optional min_similarity filtering and tenant/tier-safe sibling_window expansion.
     """
     allowed_tiers = _resolve_allowed_tiers(current_user, payload.access_level)
     if not allowed_tiers:
@@ -137,6 +221,8 @@ async def search_kb_articles(
         filters.append(KnowledgeBaseArticle.embedding.is_not(None))
         distance_expr = KnowledgeBaseArticle.embedding.cosine_distance(payload.query_embedding)
         similarity_expr = (1.0 - distance_expr).label("similarity_score")
+        if payload.min_similarity is not None:
+            filters.append((1.0 - distance_expr) >= payload.min_similarity)
 
         stmt = (
             select(KnowledgeBaseArticle, similarity_expr)
@@ -145,39 +231,26 @@ async def search_kb_articles(
             .limit(payload.limit)
         )
         rows = (await db.execute(stmt)).all()
-        items = [
-            KnowledgeBaseSearchResultItem(
-                id=article.id,
-                document_id=article.document_id,
-                chunk_index=article.chunk_index,
-                title=article.title,
-                content=article.content,
-                access_level=article.access_level,
-                similarity_score=round(float(score), 6),
-            )
-            for article, score in rows
+        primary_hits: list[tuple[KnowledgeBaseArticle, Optional[float]]] = [
+            (article, round(float(score), 6)) for article, score in rows
         ]
-        return KnowledgeBaseSearchResponse(results=items)
-
-    stmt = (
-        select(KnowledgeBaseArticle)
-        .where(*filters)
-        .order_by(KnowledgeBaseArticle.created_at.desc(), KnowledgeBaseArticle.chunk_index.asc())
-        .limit(payload.limit)
-    )
-    articles = (await db.execute(stmt)).scalars().all()
-    items = [
-        KnowledgeBaseSearchResultItem(
-            id=article.id,
-            document_id=article.document_id,
-            chunk_index=article.chunk_index,
-            title=article.title,
-            content=article.content,
-            access_level=article.access_level,
-            similarity_score=None,
+    else:
+        stmt = (
+            select(KnowledgeBaseArticle)
+            .where(*filters)
+            .order_by(KnowledgeBaseArticle.created_at.desc(), KnowledgeBaseArticle.chunk_index.asc())
+            .limit(payload.limit)
         )
-        for article in articles
-    ]
+        articles = (await db.execute(stmt)).scalars().all()
+        primary_hits = [(article, None) for article in articles]
+
+    items = await _expand_sibling_chunks(
+        db=db,
+        primary_hits=primary_hits,
+        org_id=current_user.org_id,
+        allowed_tiers=allowed_tiers,
+        sibling_window=payload.sibling_window,
+    )
     return KnowledgeBaseSearchResponse(results=items)
 
 

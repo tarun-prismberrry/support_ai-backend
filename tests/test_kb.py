@@ -261,3 +261,130 @@ async def test_kb_admin_crud_and_document_cleanup_lifecycle(
     # Confirm chunk 1 is gone
     assert (await client.get(f"/kb/{c1['id']}", headers=alice_headers)).status_code == 404
     assert ORG_B_ID != ORG_A_ID
+
+
+@pytest.mark.asyncio
+async def test_kb_search_min_similarity_filtering_and_validation(
+    client: AsyncClient,
+    alice_headers: dict[str, str],
+) -> None:
+    """Optional min_similarity filters low-score vector hits and rejects keyword-only usage."""
+    admin_dr_vec = generate_mock_vector(301)
+
+    # High threshold keeps exact match
+    tight_resp = await client.post(
+        "/kb/search",
+        json={"query_embedding": admin_dr_vec, "limit": 5, "min_similarity": 0.95},
+        headers=alice_headers,
+    )
+    assert tight_resp.status_code == 200
+    tight_hits = tight_resp.json()["results"]
+    assert len(tight_hits) == 1
+    assert tight_hits[0]["id"] == str(ORG_A_ADMIN_DR_ID)
+    assert tight_hits[0]["similarity_score"] >= 0.95
+
+    # Unreachable threshold returns empty results cleanly
+    impossible_vec = generate_mock_vector(999999)
+    empty_resp = await client.post(
+        "/kb/search",
+        json={"query_embedding": impossible_vec, "limit": 5, "min_similarity": 0.99},
+        headers=alice_headers,
+    )
+    assert empty_resp.status_code == 200
+    assert empty_resp.json()["results"] == []
+
+    # min_similarity without query_embedding fails 422 validation
+    invalid_resp = await client.post(
+        "/kb/search",
+        json={"query": "HMAC", "min_similarity": 0.5},
+        headers=alice_headers,
+    )
+    assert invalid_resp.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_kb_search_sibling_window_preserves_order_and_rbac(
+    client: AsyncClient,
+    alice_headers: dict[str, str],
+    charlie_headers: dict[str, str],
+) -> None:
+    """
+    Optional sibling_window expands prev/next chunks in document order while strictly
+    enforcing authorized_kb_tiers (never leaking higher-tier adjacent chunks).
+    """
+    doc_id = uuid.uuid4()
+    c0_vec = generate_mock_vector(7100)
+    c1_vec = generate_mock_vector(7101)
+    c2_vec = generate_mock_vector(7102)
+
+    chunks = [
+        {
+            "document_id": str(doc_id),
+            "chunk_index": 0,
+            "title": "Mixed-Tier Billing SOP",
+            "content": "Public Step 0: Check invoice status in portal.",
+            "access_level": "public",
+            "embedding": c0_vec,
+        },
+        {
+            "document_id": str(doc_id),
+            "chunk_index": 1,
+            "title": "Mixed-Tier Billing SOP",
+            "content": "Public Step 1: Submit dispute request.",
+            "access_level": "public",
+            "embedding": c1_vec,
+        },
+        {
+            "document_id": str(doc_id),
+            "chunk_index": 2,
+            "title": "Mixed-Tier Billing SOP",
+            "content": "Admin Step 2: Internal ledger override key.",
+            "access_level": "admin_only",
+            "embedding": c2_vec,
+        },
+    ]
+
+    try:
+        for chunk in chunks:
+            res = await client.post("/kb", json=chunk, headers=alice_headers)
+            assert res.status_code == 201
+
+        # 1. Default sibling_window=0 returns only primary hit
+        base_resp = await client.post(
+            "/kb/search",
+            json={"query_embedding": c1_vec, "limit": 1, "min_similarity": 0.95},
+            headers=charlie_headers,
+        )
+        assert base_resp.status_code == 200
+        base_hits = base_resp.json()["results"]
+        assert [(h["chunk_index"], h["is_sibling"]) for h in base_hits] == [(1, False)]
+
+        # 2. Charlie with sibling_window=1 gets public chunk 0 + chunk 1, NEVER admin_only chunk 2
+        charlie_resp = await client.post(
+            "/kb/search",
+            json={"query_embedding": c1_vec, "limit": 1, "min_similarity": 0.95, "sibling_window": 1},
+            headers=charlie_headers,
+        )
+        assert charlie_resp.status_code == 200
+        charlie_hits = charlie_resp.json()["results"]
+        assert [(h["chunk_index"], h["is_sibling"]) for h in charlie_hits] == [
+            (0, True),
+            (1, False),
+        ]
+        assert all(h["access_level"] == "public" for h in charlie_hits)
+
+        # 3. Alice with sibling_window=1 gets full [0, 1, 2] window in reading order
+        alice_resp = await client.post(
+            "/kb/search",
+            json={"query_embedding": c1_vec, "limit": 1, "min_similarity": 0.95, "sibling_window": 1},
+            headers=alice_headers,
+        )
+        assert alice_resp.status_code == 200
+        alice_hits = alice_resp.json()["results"]
+        assert [(h["chunk_index"], h["is_sibling"]) for h in alice_hits] == [
+            (0, True),
+            (1, False),
+            (2, True),
+        ]
+    finally:
+        await client.delete(f"/kb/documents/{doc_id}", headers=alice_headers)
