@@ -9,6 +9,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, FastAPI, Request, status
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -21,6 +22,7 @@ from app.api.v1.auth import router as auth_router
 from app.api.v1.customers import router as customers_router
 from app.api.v1.health import router as health_router
 from app.api.v1.invoices import router as invoices_router
+from app.api.v1.kb import router as kb_router
 from app.api.v1.notes import router as notes_router
 from app.api.v1.roles import router as roles_router
 from app.api.v1.tickets import router as tickets_router
@@ -95,12 +97,12 @@ def create_app() -> FastAPI:
         exc: RequestValidationError,
     ) -> JSONResponse:
         return JSONResponse(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             content={
                 "error": {
                     "code": "VALIDATION_ERROR",
                     "message": "Request validation failed",
-                    "details": exc.errors(),
+                    "details": jsonable_encoder(exc.errors()),
                 }
             },
         )
@@ -113,6 +115,7 @@ def create_app() -> FastAPI:
     api_v1.include_router(invoices_router)
     api_v1.include_router(roles_router)
     api_v1.include_router(customers_router)
+    api_v1.include_router(kb_router)
     application.include_router(api_v1)
 
     application.include_router(health_router)
@@ -122,6 +125,7 @@ def create_app() -> FastAPI:
     application.include_router(invoices_router)
     application.include_router(roles_router)
     application.include_router(customers_router)
+    application.include_router(kb_router)
     return application
 
 

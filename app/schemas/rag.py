@@ -1,0 +1,155 @@
+"""
+Knowledge Base & RAG Pydantic Schemas.
+Defines request/response contracts for multi-chunk articles and pgvector search.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+import math
+from typing import Any, Literal, Optional
+import uuid
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+AccessLevel = Literal["public", "internal_staff", "admin_only"]
+EMBEDDING_DIM = 384
+
+
+def _validate_vector_embedding(vec: Optional[list[float]]) -> Optional[list[float]]:
+    """Ensure embedding contains finite floats and is non-zero for cosine distance."""
+    if vec is None:
+        return None
+    if len(vec) != EMBEDDING_DIM:
+        raise ValueError(f"Embedding must have exactly {EMBEDDING_DIM} dimensions")
+    if not all(math.isfinite(x) for x in vec):
+        raise ValueError("Embedding must contain only finite float values")
+    if not any(x != 0.0 for x in vec):
+        raise ValueError("Embedding cannot be an all-zero vector")
+    return vec
+
+
+class KnowledgeBaseArticleCreate(BaseModel):
+    """Payload for ingesting a Knowledge Base article chunk."""
+
+    title: str = Field(..., min_length=2, max_length=255, description="Article title")
+    content: str = Field(..., min_length=1, description="Markdown or plain-text chunk content")
+    access_level: AccessLevel = Field(
+        default="public",
+        description="RBAC visibility tier: public, internal_staff, or admin_only",
+    )
+    document_id: Optional[uuid.UUID] = Field(
+        None,
+        description="Parent document UUID grouping multi-chunk articles (auto-generated if omitted)",
+    )
+    chunk_index: int = Field(default=0, ge=0, description="Zero-based chunk offset within document")
+    embedding: Optional[list[float]] = Field(
+        None,
+        description=f"Optional {EMBEDDING_DIM}-dimensional dense vector (all-MiniLM-L6-v2)",
+    )
+
+    @field_validator("embedding")
+    @classmethod
+    def check_embedding(cls, v: Optional[list[float]]) -> Optional[list[float]]:
+        return _validate_vector_embedding(v)
+
+
+class KnowledgeBaseArticleUpdate(BaseModel):
+    """Payload for updating an existing Knowledge Base chunk."""
+
+    title: Optional[str] = Field(None, min_length=2, max_length=255)
+    content: Optional[str] = Field(None, min_length=1)
+    access_level: Optional[AccessLevel] = None
+    embedding: Optional[list[float]] = None
+
+    @field_validator("embedding")
+    @classmethod
+    def check_embedding(cls, v: Optional[list[float]]) -> Optional[list[float]]:
+        return _validate_vector_embedding(v)
+
+
+class KnowledgeBaseArticleResponse(BaseModel):
+    """Serialized Knowledge Base article chunk representation."""
+
+    id: uuid.UUID
+    org_id: uuid.UUID
+    document_id: uuid.UUID
+    chunk_index: int
+    title: str
+    content: str
+    access_level: str
+    has_embedding: bool
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def resolve_orm_fields(cls, data: Any) -> Any:
+        """Compute has_embedding without exposing raw 384-dim float arrays on list/detail views."""
+        if hasattr(data, "__table__"):
+            return {
+                "id": data.id,
+                "org_id": data.org_id,
+                "document_id": data.document_id,
+                "chunk_index": data.chunk_index,
+                "title": data.title,
+                "content": data.content,
+                "access_level": data.access_level,
+                "has_embedding": data.embedding is not None,
+                "created_at": data.created_at,
+            }
+        return data
+
+
+class KnowledgeBaseSearchRequest(BaseModel):
+    """Semantic vector and/or keyword search query for Knowledge Base retrieval."""
+
+    query: Optional[str] = Field(
+        None,
+        min_length=1,
+        max_length=500,
+        description="Optional keyword query for text matching or hybrid filtering",
+    )
+    query_embedding: Optional[list[float]] = Field(
+        None,
+        description=f"Optional {EMBEDDING_DIM}-dimensional query vector for cosine similarity ranking",
+    )
+    access_level: Optional[AccessLevel] = Field(
+        None,
+        description="Optional tier filter (must still fall within caller's authorized_kb_tiers)",
+    )
+    limit: int = Field(default=5, ge=1, le=50, description="Maximum number of chunks to return")
+
+    @field_validator("query_embedding")
+    @classmethod
+    def check_query_embedding(cls, v: Optional[list[float]]) -> Optional[list[float]]:
+        return _validate_vector_embedding(v)
+
+    @model_validator(mode="after")
+    def require_query_or_embedding(self) -> KnowledgeBaseSearchRequest:
+        has_text = bool(self.query and self.query.strip())
+        if not has_text and self.query_embedding is None:
+            raise ValueError("Provide at least one of 'query' or 'query_embedding'")
+        return self
+
+
+class KnowledgeBaseSearchResultItem(BaseModel):
+    """Canonical retrieve_kb search result chunk (CONTRACTS.md Section 5)."""
+
+    id: uuid.UUID
+    document_id: uuid.UUID
+    chunk_index: int
+    title: str
+    content: str
+    access_level: str
+    similarity_score: Optional[float] = Field(
+        None,
+        description="Cosine similarity score in [-1, 1] when query_embedding is provided",
+    )
+
+
+class KnowledgeBaseSearchResponse(BaseModel):
+    """Top-level retrieve_kb search response envelope."""
+
+    results: list[KnowledgeBaseSearchResultItem]

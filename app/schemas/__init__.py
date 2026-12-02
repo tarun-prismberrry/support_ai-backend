@@ -17,6 +17,14 @@ from app.schemas.customer import (
     CustomerUpdate,
     CustomerUpdateSelf,
 )
+from app.schemas.rag import (
+    KnowledgeBaseArticleCreate,
+    KnowledgeBaseArticleResponse,
+    KnowledgeBaseArticleUpdate,
+    KnowledgeBaseSearchRequest,
+    KnowledgeBaseSearchResponse,
+    KnowledgeBaseSearchResultItem,
+)
 from app.schemas.role import (
     PermissionResponse,
     RoleCreate,
@@ -40,6 +48,12 @@ __all__ = [
     "CustomerUpdate",
     "CustomerUpdateSelf",
     "CustomerResponse",
+    "KnowledgeBaseArticleCreate",
+    "KnowledgeBaseArticleUpdate",
+    "KnowledgeBaseArticleResponse",
+    "KnowledgeBaseSearchRequest",
+    "KnowledgeBaseSearchResultItem",
+    "KnowledgeBaseSearchResponse",
     "PermissionResponse",
     "RoleCreate",
     "RoleUpdate",

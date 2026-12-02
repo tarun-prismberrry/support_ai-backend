@@ -1,0 +1,263 @@
+"""
+Knowledge Base & RAG Vector Search API Tests (CONTRACTS.md Section 5 & Section 8).
+Verifies multi-tenant isolation, KB access-tier enforcement, pgvector cosine similarity,
+and administrative article lifecycle operations.
+"""
+
+from __future__ import annotations
+
+import uuid
+
+import pytest
+from httpx import AsyncClient
+
+from app.scripts.seed import generate_mock_vector
+from tests.conftest import ORG_A_ID, ORG_B_ID
+
+# Deterministic seeded KB article UUIDs from app/scripts/seed.py
+ORG_A_ADMIN_DR_ID = uuid.uuid5(uuid.NAMESPACE_DNS, "kb-orga-admin-dr")
+ORG_A_REFUND_SOP_0_ID = uuid.uuid5(uuid.NAMESPACE_DNS, "kb-orga-refund-sop-0")
+ORG_A_SECURITY_0_ID = uuid.uuid5(uuid.NAMESPACE_DNS, "kb-orga-security-0")
+ORG_B_ONBOARDING_ID = uuid.uuid5(uuid.NAMESPACE_DNS, "kb-orgb-onboarding")
+
+
+@pytest.mark.asyncio
+async def test_kb_list_enforces_authorized_tiers_and_tenant(
+    client: AsyncClient,
+    alice_headers: dict[str, str],
+    bob_headers: dict[str, str],
+    charlie_headers: dict[str, str],
+) -> None:
+    """List filtering must enforce org_id and authorized_kb_tiers per role."""
+    # Charlie (End_Customer): public only
+    charlie_resp = await client.get("/kb", headers=charlie_headers)
+    assert charlie_resp.status_code == 200
+    charlie_items = charlie_resp.json()
+    assert len(charlie_items) > 0
+    assert {item["access_level"] for item in charlie_items} == {"public"}
+    assert all(item["org_id"] == str(ORG_A_ID) for item in charlie_items)
+
+    # Bob (Support_Agent): public + internal_staff (no admin_only)
+    bob_resp = await client.get("/kb", headers=bob_headers)
+    assert bob_resp.status_code == 200
+    bob_tiers = {item["access_level"] for item in bob_resp.json()}
+    assert "public" in bob_tiers
+    assert "internal_staff" in bob_tiers
+    assert "admin_only" not in bob_tiers
+
+    # Alice (Org_Admin): all three tiers in Org A only
+    alice_resp = await client.get("/kb", headers=alice_headers)
+    assert alice_resp.status_code == 200
+    alice_items = alice_resp.json()
+    assert {item["access_level"] for item in alice_items} == {"public", "internal_staff", "admin_only"}
+    assert all(item["org_id"] == str(ORG_A_ID) for item in alice_items)
+
+
+@pytest.mark.asyncio
+async def test_kb_explicit_tier_filter_blocks_privilege_escalation(
+    client: AsyncClient,
+    bob_headers: dict[str, str],
+    charlie_headers: dict[str, str],
+) -> None:
+    """Requesting an unauthorized KB tier explicitly must return 403 FORBIDDEN."""
+    resp_charlie = await client.get("/kb", params={"access_level": "internal_staff"}, headers=charlie_headers)
+    assert resp_charlie.status_code == 403
+    assert resp_charlie.json()["error"]["code"] == "FORBIDDEN"
+
+    resp_bob = await client.get("/kb", params={"access_level": "admin_only"}, headers=bob_headers)
+    assert resp_bob.status_code == 403
+    assert resp_bob.json()["error"]["code"] == "FORBIDDEN"
+
+
+@pytest.mark.asyncio
+async def test_kb_detail_tier_and_cross_tenant_isolation(
+    client: AsyncClient,
+    alice_headers: dict[str, str],
+    charlie_headers: dict[str, str],
+) -> None:
+    """Single article lookup masks cross-tenant rows with 404 and blocks tier escalation with 403."""
+    # Charlie cannot fetch Org A admin_only article
+    forbidden_resp = await client.get(f"/kb/{ORG_A_ADMIN_DR_ID}", headers=charlie_headers)
+    assert forbidden_resp.status_code == 403
+    assert forbidden_resp.json()["error"]["code"] == "FORBIDDEN"
+
+    # Alice (Org A) cannot fetch Org B article (returns 404 via tenant barrier)
+    cross_tenant_resp = await client.get(f"/kb/{ORG_B_ONBOARDING_ID}", headers=alice_headers)
+    assert cross_tenant_resp.status_code == 404
+    assert cross_tenant_resp.json()["error"]["code"] == "NOT_FOUND"
+
+    # Charlie can fetch Org A public article
+    ok_resp = await client.get(f"/kb/{ORG_A_SECURITY_0_ID}", headers=charlie_headers)
+    assert ok_resp.status_code == 200
+    data = ok_resp.json()
+    assert data["id"] == str(ORG_A_SECURITY_0_ID)
+    assert data["has_embedding"] is True
+
+
+@pytest.mark.asyncio
+async def test_kb_vector_search_enforces_tier_and_tenant_isolation(
+    client: AsyncClient,
+    alice_headers: dict[str, str],
+    bob_headers: dict[str, str],
+    charlie_headers: dict[str, str],
+    dave_headers: dict[str, str],
+) -> None:
+    """Semantic pgvector search must rank matching vectors first while enforcing RBAC & RLS."""
+    admin_dr_vec = generate_mock_vector(301)      # Matches ORG_A_ADMIN_DR_ID (admin_only)
+    refund_sop_vec = generate_mock_vector(101)    # Matches ORG_A_REFUND_SOP_0_ID (internal_staff)
+    security_faq_vec = generate_mock_vector(201)  # Matches ORG_A_SECURITY_0_ID (public)
+
+    # 1. Alice searches with admin_only vector -> top hit is DR article with score ~1.0
+    alice_res = await client.post(
+        "/kb/search",
+        json={"query_embedding": admin_dr_vec, "limit": 3},
+        headers=alice_headers,
+    )
+    assert alice_res.status_code == 200
+    alice_hits = alice_res.json()["results"]
+    assert len(alice_hits) > 0
+    assert alice_hits[0]["id"] == str(ORG_A_ADMIN_DR_ID)
+    assert alice_hits[0]["similarity_score"] >= 0.99
+
+    # 2. Bob searches with the exact same admin_only vector -> NEVER sees admin_only chunk
+    bob_res = await client.post(
+        "/kb/search",
+        json={"query_embedding": admin_dr_vec, "limit": 5},
+        headers=bob_headers,
+    )
+    assert bob_res.status_code == 200
+    bob_hit_ids = {item["id"] for item in bob_res.json()["results"]}
+    assert str(ORG_A_ADMIN_DR_ID) not in bob_hit_ids
+
+    # 3. Charlie searches with internal_staff vector -> NEVER sees internal_staff chunks
+    charlie_res = await client.post(
+        "/kb/search",
+        json={"query_embedding": refund_sop_vec, "limit": 5},
+        headers=charlie_headers,
+    )
+    assert charlie_res.status_code == 200
+    charlie_hits = charlie_res.json()["results"]
+    assert all(item["access_level"] == "public" for item in charlie_hits)
+    assert str(ORG_A_REFUND_SOP_0_ID) not in {item["id"] for item in charlie_hits}
+
+    # 4. Dave (Org B) searches with Org A vector -> strictly gets Org B docs only
+    dave_res = await client.post(
+        "/kb/search",
+        json={"query_embedding": security_faq_vec, "limit": 10},
+        headers=dave_headers,
+    )
+    assert dave_res.status_code == 200
+    dave_hit_ids = {item["id"] for item in dave_res.json()["results"]}
+    assert str(ORG_A_SECURITY_0_ID) not in dave_hit_ids
+    assert str(ORG_B_ONBOARDING_ID) in dave_hit_ids
+
+
+@pytest.mark.asyncio
+async def test_kb_search_keyword_fallback_and_validation(
+    client: AsyncClient,
+    bob_headers: dict[str, str],
+) -> None:
+    """Keyword-only search works without query_embedding; empty query payload fails 422."""
+    keyword_resp = await client.post(
+        "/kb/search",
+        json={"query": "HMAC-SHA256", "limit": 5},
+        headers=bob_headers,
+    )
+    assert keyword_resp.status_code == 200
+    hits = keyword_resp.json()["results"]
+    assert len(hits) == 1
+    assert hits[0]["access_level"] == "internal_staff"
+    assert hits[0]["similarity_score"] is None
+
+    empty_resp = await client.post("/kb/search", json={}, headers=bob_headers)
+    assert empty_resp.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_kb_write_rbac_and_validation(
+    client: AsyncClient,
+    alice_headers: dict[str, str],
+    bob_headers: dict[str, str],
+    charlie_headers: dict[str, str],
+) -> None:
+    """Only admins (role.manage / *) may mutate KB; zero embeddings fail validation."""
+    payload = {
+        "title": "Unauthorized KB Draft",
+        "content": "Attempted unprivileged ingestion.",
+        "access_level": "public",
+    }
+    assert (await client.post("/kb", json=payload, headers=charlie_headers)).status_code == 403
+    assert (await client.post("/kb", json=payload, headers=bob_headers)).status_code == 403
+
+    bad_vec_payload = {
+        **payload,
+        "embedding": [0.0] * 384,
+    }
+    assert (await client.post("/kb", json=bad_vec_payload, headers=alice_headers)).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_kb_admin_crud_and_document_cleanup_lifecycle(
+    client: AsyncClient,
+    alice_headers: dict[str, str],
+    dave_headers: dict[str, str],
+) -> None:
+    """Admin can ingest multi-chunk documents, update, delete chunk, and delete whole document."""
+    doc_id = uuid.uuid4()
+    chunk_0_payload = {
+        "document_id": str(doc_id),
+        "chunk_index": 0,
+        "title": "SLA Escalation Runbook",
+        "content": "Chunk 0: Escalate P1 outages within 15 minutes.",
+        "access_level": "internal_staff",
+        "embedding": generate_mock_vector(9001),
+    }
+    chunk_1_payload = {
+        "document_id": str(doc_id),
+        "chunk_index": 1,
+        "title": "SLA Escalation Runbook",
+        "content": "Chunk 1: Page on-call SRE via PagerDuty.",
+        "access_level": "internal_staff",
+        "embedding": generate_mock_vector(9002),
+    }
+
+    r0 = await client.post("/kb", json=chunk_0_payload, headers=alice_headers)
+    assert r0.status_code == 201
+    c0 = r0.json()
+    assert c0["document_id"] == str(doc_id)
+    assert c0["has_embedding"] is True
+
+    r1 = await client.post("/kb", json=chunk_1_payload, headers=alice_headers)
+    assert r1.status_code == 201
+    c1 = r1.json()
+
+    # Cross-tenant update blocked (404)
+    cross_patch = await client.patch(
+        f"/kb/{c0['id']}",
+        json={"title": "Tampered Title"},
+        headers=dave_headers,
+    )
+    assert cross_patch.status_code == 404
+
+    # Alice updates chunk 0
+    patch_resp = await client.patch(
+        f"/kb/{c0['id']}",
+        json={"access_level": "admin_only", "content": "Chunk 0: Escalate P0/P1 within 10 minutes."},
+        headers=alice_headers,
+    )
+    assert patch_resp.status_code == 200
+    assert patch_resp.json()["access_level"] == "admin_only"
+
+    # Alice deletes chunk 0
+    del_chunk = await client.delete(f"/kb/{c0['id']}", headers=alice_headers)
+    assert del_chunk.status_code == 200
+    assert del_chunk.json()["status"] == "deleted"
+
+    # Alice deletes remaining document chunks cleanly by document_id
+    del_doc = await client.delete(f"/kb/documents/{doc_id}", headers=alice_headers)
+    assert del_doc.status_code == 200
+    assert del_doc.json()["chunks_deleted"] == 1
+
+    # Confirm chunk 1 is gone
+    assert (await client.get(f"/kb/{c1['id']}", headers=alice_headers)).status_code == 404
+    assert ORG_B_ID != ORG_A_ID
