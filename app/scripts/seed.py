@@ -12,14 +12,17 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import random
 import uuid
 
 from sqlalchemy import delete, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from app.core.config import get_settings
 from app.core.database import async_session_factory
 from app.core.redis import get_redis_client
 from app.core.security import hash_password
@@ -92,12 +95,35 @@ def generate_mock_vector(seed_val: int, dim: int = 384) -> list[float]:
     return [round(x / norm, 6) for x in raw]
 
 
+@asynccontextmanager
+async def _get_seed_session() -> AsyncGenerator[AsyncSession, None]:
+    """Yield an admin async session for cross-tenant seeding, disposing temporary engines."""
+    settings = get_settings()
+    if settings.migration_database_url == settings.DATABASE_URL:
+        async with async_session_factory() as session:
+            yield session
+        return
+
+    admin_engine = create_async_engine(settings.migration_database_url, echo=False)
+    admin_session_factory = async_sessionmaker(
+        bind=admin_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autoflush=False,
+    )
+    try:
+        async with admin_session_factory() as session:
+            yield session
+    finally:
+        await admin_engine.dispose()
+
+
 async def seed_database() -> None:
     """Populate database with complete deterministic test fixture."""
     print("🚀 Starting Synthetic Database Seeding...")
     rng = random.Random(42)  # Deterministic RNG — same data every run
 
-    async with async_session_factory() as db:
+    async with _get_seed_session() as db:
         # ---------------------------------------------------------------------
         # 1. Cascading Purge (Idempotent — safe to re-run)
         # ---------------------------------------------------------------------

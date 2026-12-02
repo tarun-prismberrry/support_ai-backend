@@ -26,7 +26,7 @@ if config.config_file_name is not None:
 # 2. Dynamically Inject Database Connection URL (12-Factor App)
 # -------------------------------------------------------------------------
 settings = get_settings()
-config.set_main_option("sqlalchemy.url", settings.DATABASE_URL)
+config.set_main_option("sqlalchemy.url", settings.migration_database_url)
 
 # -------------------------------------------------------------------------
 # 3. Bind Declarative Base Metadata for Autogenerate Support

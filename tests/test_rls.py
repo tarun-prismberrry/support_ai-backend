@@ -12,11 +12,15 @@ from __future__ import annotations
 
 import uuid
 import pytest
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import async_session_factory, set_db_tenant_context
-from tests.conftest import ORG_A_ID, ORG_B_ID
+from app.core.dependencies import get_current_user, invalidate_user_cache
+from app.core.security import create_access_token
+from app.models.tenant import Role
+from tests.conftest import CHARLIE_CUSTOMER_ID, CHARLIE_USER_ID, ORG_A_ID, ORG_B_ID
 
 EVE_CUSTOMER_ID = uuid.UUID("eeeeeee2-2222-2222-2222-222222222222")
 
@@ -129,3 +133,58 @@ async def test_rls_blocks_cross_tenant_insert() -> None:
 
         err_msg = str(exc_info.value).lower()
         assert "row-level security" in err_msg or "policy" in err_msg
+
+
+@pytest.mark.asyncio
+async def test_app_user_cache_miss_resolves_customer_context() -> None:
+    """
+    Proves two-phase identity resolution under non-superuser 'app_user':
+    On a Redis cache miss, get_current_user sets app.current_org_id before
+    loading tenant-scoped roles and customer profiles, so Charlie's customer_id
+    is preserved rather than blocked by FORCE ROW LEVEL SECURITY.
+    """
+    await invalidate_user_cache(CHARLIE_USER_ID)
+    token = create_access_token(user_id=CHARLIE_USER_ID)
+    creds = HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
+
+    async with async_session_factory() as db:
+        await db.execute(text("SET ROLE app_user;"))
+        try:
+            ctx = await get_current_user(credentials=creds, db=db)
+            assert ctx.org_id == ORG_A_ID
+            assert ctx.customer_id == CHARLIE_CUSTOMER_ID
+            assert ctx.role == "End_Customer"
+        finally:
+            await db.rollback()
+            await db.execute(text("RESET ROLE;"))
+
+
+@pytest.mark.asyncio
+async def test_app_user_post_commit_refresh_preserves_rls_context() -> None:
+    """
+    Proves after_begin re-applies transaction-local app.current_org_id after commit()
+    so db.refresh() on a non-system custom role succeeds under app_user + FORCE RLS.
+    """
+    role_id = uuid.uuid4()
+    async with async_session_factory() as db:
+        await db.execute(text("SET ROLE app_user;"))
+        try:
+            await set_db_tenant_context(db, ORG_A_ID)
+            custom_role = Role(
+                id=role_id,
+                org_id=ORG_A_ID,
+                name=f"rls-test-role-{role_id.hex[:8]}",
+                description="Temporary custom role for post-commit refresh verification",
+                is_system=False,
+            )
+            db.add(custom_role)
+            await db.commit()
+            await db.refresh(custom_role)
+            assert custom_role.id == role_id
+            assert custom_role.org_id == ORG_A_ID
+
+            await db.delete(custom_role)
+            await db.commit()
+        finally:
+            await db.rollback()
+            await db.execute(text("RESET ROLE;"))

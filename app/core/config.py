@@ -4,7 +4,7 @@ Validated at startup using Pydantic Settings (PEP 621 / Pydantic v2).
 """
 
 from functools import lru_cache
-from typing import Literal
+from typing import Literal, Optional
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -16,10 +16,11 @@ class Settings(BaseSettings):
     PORT: int = 8000
 
     # PostgreSQL Connection Strings
-    # Async driver for FastAPI queries (asyncpg)
+    # Async driver for FastAPI runtime queries (non-superuser app_user enforces RLS)
     DATABASE_URL: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/support_ai_db"
-    # Sync driver for Alembic database migrations
+    # Sync/admin driver for Alembic database migrations and seeding
     DATABASE_URL_SYNC: str = "postgresql+psycopg://postgres:postgres@localhost:5432/support_ai_db"
+    DATABASE_ADMIN_URL: Optional[str] = None
     DB_POOL_SIZE: int = 10
     DB_MAX_OVERFLOW: int = 20
 
@@ -39,6 +40,20 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",  # Ignore extra environment variables not defined here
     )
+
+    @property
+    def migration_database_url(self) -> str:
+        """
+        Return the asyncpg connection URL used for schema migrations and seeding.
+        Allows runtime DATABASE_URL to run as non-superuser 'app_user' while
+        Alembic and seeders retain table-owner privileges.
+        """
+        raw_url = self.DATABASE_ADMIN_URL or self.DATABASE_URL_SYNC or self.DATABASE_URL
+        if raw_url.startswith("postgresql+psycopg://"):
+            return raw_url.replace("postgresql+psycopg://", "postgresql+asyncpg://", 1)
+        if raw_url.startswith("postgresql://"):
+            return raw_url.replace("postgresql://", "postgresql+asyncpg://", 1)
+        return raw_url
 
 
 @lru_cache

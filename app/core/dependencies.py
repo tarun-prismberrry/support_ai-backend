@@ -20,7 +20,7 @@ from app.core.database import get_db, set_db_tenant_context
 from app.core.redis import get_redis_client
 from app.core.security import decode_access_token
 from app.models.tenant import Role
-from app.models.user import User
+from app.models.user import Customer, User
 
 settings = get_settings()
 
@@ -127,17 +127,9 @@ async def get_current_user(
         # Graceful degradation: If Redis is unavailable, fall back to DB lookup seamlessly
         pass
 
-    # 2. Cache Miss: Query PostgreSQL with preloaded role and customer profiles
-    stmt = (
-        select(User)
-        .options(
-            selectinload(User.role).selectinload(Role.permissions),
-            selectinload(User.customer),
-        )
-        .where(User.id == user_uuid)
-    )
-    result = await db.execute(stmt)
-    user = result.scalar_one_or_none()
+    # 2. Cache Miss: Phase 1 - Resolve User identity & org_id ('users' has no RLS)
+    user_stmt = select(User).where(User.id == user_uuid)
+    user = (await db.execute(user_stmt)).scalar_one_or_none()
 
     if not user:
         raise HTTPException(
@@ -153,19 +145,30 @@ async def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    if not user.role:
+    # Set PostgreSQL Row-Level Security (RLS) tenant context BEFORE querying
+    # tenant-scoped tables (roles, role_permissions, customers)
+    await set_db_tenant_context(db, user.org_id)
+
+    # Phase 2 - Load tenant-scoped Role/Permissions and Customer profile under RLS
+    role_stmt = (
+        select(Role)
+        .options(selectinload(Role.permissions))
+        .where(Role.id == user.role_id)
+    )
+    role = (await db.execute(role_stmt)).scalar_one_or_none()
+
+    if not role:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="User has no role assigned",
         )
 
-    # Set PostgreSQL Row-Level Security (RLS) tenant context on this transaction!
-    await set_db_tenant_context(db, user.org_id)
+    customer_stmt = select(Customer.id).where(Customer.user_id == user.id)
+    customer_id = (await db.execute(customer_stmt)).scalar_one_or_none()
 
     permissions: list[str] = (
-        [p.slug for p in user.role.permissions] if user.role and user.role.permissions else []
+        [p.slug for p in role.permissions] if role.permissions else []
     )
-    customer_id = user.customer.id if user.customer else None
 
     user_context = UserContext(
         id=user.id,
@@ -174,7 +177,7 @@ async def get_current_user(
         full_name=user.full_name,
         org_id=user.org_id,
         customer_id=customer_id,
-        role=user.role.name,
+        role=role.name,
         permissions=permissions,
         authorized_kb_tiers=resolve_kb_tiers(permissions),
     )

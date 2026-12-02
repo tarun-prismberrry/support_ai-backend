@@ -10,7 +10,7 @@ from decimal import Decimal
 import pytest
 from httpx import AsyncClient
 
-from app.core.database import async_session_factory
+from app.core.database import async_session_factory, set_db_tenant_context
 from app.models.billing import Invoice
 from tests.conftest import ORG_A_ID
 
@@ -70,6 +70,7 @@ async def test_full_hitl_refund_workflow(
     # Create an isolated test invoice so Charlie's seeded flagship invoice remains untouched
     test_inv_id = uuid.uuid4()
     async with async_session_factory() as db:
+        await set_db_tenant_context(db, ORG_A_ID)
         test_inv = Invoice(
             id=test_inv_id,
             org_id=ORG_A_ID,

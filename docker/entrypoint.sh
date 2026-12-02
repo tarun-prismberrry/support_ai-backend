@@ -37,21 +37,26 @@ if [ "$ENVIRONMENT" != "production" ]; then
     python - << 'EOF'
 import asyncio
 from sqlalchemy import text
-from app.core.database import async_session_factory
+from sqlalchemy.ext.asyncio import create_async_engine
+from app.core.config import get_settings
 from app.scripts.seed import seed_database
 
 async def check_and_seed():
+    settings = get_settings()
+    engine = create_async_engine(settings.migration_database_url)
     try:
-        async with async_session_factory() as db:
-            res = await db.execute(text("SELECT count(*) FROM users"))
+        async with engine.connect() as conn:
+            res = await conn.execute(text("SELECT count(*) FROM users"))
             count = res.scalar()
-            if count == 0:
-                print("Database is empty (0 users found). Auto-seeding initial test data...")
-                await seed_database()
-            else:
-                print(f"Database already populated ({count} users found). Skipping seed.")
+        if count == 0:
+            print("Database is empty (0 users found). Auto-seeding initial test data...")
+            await seed_database()
+        else:
+            print(f"Database already populated ({count} users found). Skipping seed.")
     except Exception as e:
         print(f"Error during auto-seed check: {e}")
+    finally:
+        await engine.dispose()
 
 asyncio.run(check_and_seed())
 EOF

@@ -5,14 +5,14 @@ Built with SQLAlchemy 2.0 and asyncpg for non-blocking PostgreSQL queries.
 
 from collections.abc import AsyncGenerator
 from uuid import UUID
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
     async_sessionmaker,
     create_async_engine,
 )
-from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy.orm import DeclarativeBase, Session
 
 from app.core.config import get_settings
 
@@ -61,6 +61,20 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
             await session.close()
 
 
+@event.listens_for(Session, "after_begin")
+def _apply_tenant_context_on_begin(session: Session, _transaction, connection) -> None:
+    """
+    Re-apply transaction-local RLS tenant context whenever a session starts a new
+    transaction (e.g., db.refresh() after db.commit()).
+    """
+    org_id = session.info.get("org_id")
+    if org_id:
+        connection.execute(
+            text("SELECT set_config('app.current_org_id', :org_id, true)"),
+            {"org_id": str(org_id)},
+        )
+
+
 # 5. Multi-Tenant Row-Level Security (RLS) Session Setter
 async def set_db_tenant_context(session: AsyncSession, org_id: UUID | str) -> None:
     """
@@ -69,6 +83,7 @@ async def set_db_tenant_context(session: AsyncSession, org_id: UUID | str) -> No
     The third parameter 'true' makes this setting local to the current transaction
     (equivalent to SET LOCAL). This guarantees tenant isolation in connection pools.
     """
+    session.info["org_id"] = str(org_id)
     await session.execute(
         text("SELECT set_config('app.current_org_id', :org_id, true)"),
         {"org_id": str(org_id)},
