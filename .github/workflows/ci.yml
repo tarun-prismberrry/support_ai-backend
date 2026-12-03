@@ -41,7 +41,7 @@ jobs:
       LOG_LEVEL: INFO
       HOST: 0.0.0.0
       PORT: 8000
-      DATABASE_URL: postgresql+asyncpg://postgres:postgres@localhost:5432/support_ai_db
+      DATABASE_URL: postgresql+asyncpg://app_user:app_pass@localhost:5432/support_ai_db
       DATABASE_URL_SYNC: postgresql://postgres:postgres@localhost:5432/support_ai_db
       REDIS_URL: redis://localhost:6379/0
       JWT_SECRET_KEY: ci-secret-key-change-in-production-min-32-chars
@@ -63,7 +63,10 @@ jobs:
         run: uv python install 3.11
 
       - name: Install Dependencies
-        run: uv sync --all-groups
+        run: uv sync --locked --all-groups
+
+      - name: Lint Codebase (Ruff)
+        run: uv run ruff check app tests
 
       - name: Apply Database Migrations (Alembic)
         run: uv run python -m alembic upgrade head
@@ -71,7 +74,7 @@ jobs:
       - name: Seed Deterministic Synthetic Test Data
         run: uv run python -m app.scripts.seed
 
-      - name: Execute Pytest Integration Test Suite
+      - name: Execute Pytest Integration Test Suite (app_user RLS)
         run: uv run pytest --cov=app tests/
 
   docker:

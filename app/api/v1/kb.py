@@ -6,8 +6,8 @@ matching CONTRACTS.md Section 5.
 
 from __future__ import annotations
 
-from typing import Any, Optional
 import uuid
+from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import and_, delete, or_, select

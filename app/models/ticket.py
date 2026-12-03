@@ -3,9 +3,10 @@ Ticketing Domain Models.
 Defines Ticket, TicketMessage (public chat dialogue), and TicketNote (staff-only whispers).
 """
 
+import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING
-import uuid
+
 from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Integer, String, Text, func
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -14,9 +15,9 @@ from app.core.database import Base
 from app.models.base import TimestampMixin, UUIDPrimaryKeyMixin
 
 if TYPE_CHECKING:
-    from app.models.tenant import Organization
-    from app.models.user import User, Customer
     from app.models.billing import Invoice
+    from app.models.tenant import Organization
+    from app.models.user import Customer, User
 
 
 class Ticket(Base, UUIDPrimaryKeyMixin, TimestampMixin):
@@ -110,7 +111,8 @@ class TicketMessage(Base, UUIDPrimaryKeyMixin):
         nullable=False,
         index=True,
     )
-    sender_type: Mapped[str] = mapped_column(String(32), nullable=False)  # 'customer', 'support_agent', 'ai_agent', 'system'
+    # 'customer', 'support_agent', 'ai_agent', 'system'
+    sender_type: Mapped[str] = mapped_column(String(32), nullable=False)
     sender_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)  # Nullable for AI agents
     body: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(

@@ -11,7 +11,6 @@ from typing import Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
-
 # ── Public Messages (Dialogue History) ───────────────────────────────────────
 
 class TicketMessageCreate(BaseModel):
@@ -19,7 +18,10 @@ class TicketMessageCreate(BaseModel):
     body: str = Field(..., min_length=1, max_length=10000, description="Message text content")
     sender_type: Optional[str] = Field(
         default=None,
-        description="Optional sender override ('customer', 'support_agent', 'ai_agent'). Auto-detected from auth token if omitted.",
+        description=(
+            "Optional sender override ('customer', 'support_agent', 'ai_agent'). "
+            "Auto-detected from auth token if omitted."
+        ),
     )
 
 

@@ -90,7 +90,7 @@ async def get_current_user(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=f"Invalid or expired token: {str(exc)}",
             headers={"WWW-Authenticate": "Bearer"},
-        )
+        ) from exc
 
     # In Lean JWT (CONTRACTS.md), user_id is in "user_id" or "sub"
     raw_user_id = payload.get("user_id") or payload.get("sub")
@@ -103,12 +103,12 @@ async def get_current_user(
 
     try:
         user_uuid = uuid.UUID(str(raw_user_id))
-    except ValueError:
+    except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token contains malformed user identifier",
             headers={"WWW-Authenticate": "Bearer"},
-        )
+        ) from exc
 
     # 1. Cache-Aside Check in Redis (<0.5ms fast path)
     redis_key = f"cache:user:{user_uuid}"

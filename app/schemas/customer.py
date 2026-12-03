@@ -5,9 +5,9 @@ Defines payloads for customer CRM profiles, demographic attributes, and updates.
 
 from __future__ import annotations
 
+import uuid
 from datetime import datetime
 from typing import Any, Optional
-import uuid
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 

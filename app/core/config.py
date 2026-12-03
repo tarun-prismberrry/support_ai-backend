@@ -5,6 +5,7 @@ Validated at startup using Pydantic Settings (PEP 621 / Pydantic v2).
 
 from functools import lru_cache
 from typing import Literal, Optional
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 

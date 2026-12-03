@@ -6,6 +6,7 @@ Provides a shared asynchronous connection pool across the application lifecycle.
 from __future__ import annotations
 
 import redis.asyncio as aioredis
+
 from app.core.config import get_settings
 
 settings = get_settings()

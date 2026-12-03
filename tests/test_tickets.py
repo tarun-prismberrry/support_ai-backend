@@ -5,6 +5,7 @@ Ticket Lifecycle, RBAC, Dialogue, and Multi-Tenant Isolation Tests (CONTRACTS.md
 from __future__ import annotations
 
 import uuid
+
 import pytest
 from httpx import AsyncClient
 

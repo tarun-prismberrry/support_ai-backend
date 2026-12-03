@@ -11,13 +11,13 @@ from typing import TYPE_CHECKING, Optional
 from sqlalchemy import ForeignKey, Numeric, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.models.base import TimestampMixin, UUIDPrimaryKeyMixin
 from app.core.database import Base
+from app.models.base import TimestampMixin, UUIDPrimaryKeyMixin
 
 if TYPE_CHECKING:
     from app.models.tenant import Organization
-    from app.models.user import Customer
     from app.models.ticket import Ticket
+    from app.models.user import Customer
 
 
 class Invoice(Base, UUIDPrimaryKeyMixin, TimestampMixin):

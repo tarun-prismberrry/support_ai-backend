@@ -5,6 +5,7 @@ Built with SQLAlchemy 2.0 and asyncpg for non-blocking PostgreSQL queries.
 
 from collections.abc import AsyncGenerator
 from uuid import UUID
+
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -79,7 +80,7 @@ def _apply_tenant_context_on_begin(session: Session, _transaction, connection) -
 async def set_db_tenant_context(session: AsyncSession, org_id: UUID | str) -> None:
     """
     Sets the transaction-local 'app.current_org_id' configuration variable in PostgreSQL.
-    
+
     The third parameter 'true' makes this setting local to the current transaction
     (equivalent to SET LOCAL). This guarantees tenant isolation in connection pools.
     """

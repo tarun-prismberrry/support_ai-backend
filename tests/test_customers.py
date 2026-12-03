@@ -7,6 +7,7 @@ demographic attributes, multi-tenant isolation, and permission boundaries.
 from __future__ import annotations
 
 import uuid
+
 import pytest
 from httpx import AsyncClient
 

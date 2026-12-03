@@ -12,12 +12,12 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import random
+import uuid
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-import random
-import uuid
 
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -26,7 +26,6 @@ from app.core.config import get_settings
 from app.core.database import async_session_factory
 from app.core.redis import get_redis_client
 from app.core.security import hash_password
-from app.models.audit import AuditLog
 from app.models.billing import Invoice
 from app.models.rag import KnowledgeBaseArticle
 from app.models.tenant import Organization, Permission, Role, RolePermission

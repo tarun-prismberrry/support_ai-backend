@@ -3,8 +3,9 @@ User and Customer Domain Models.
 Defines User (authentication, credentials, roles) and Customer (business profiles, demographics).
 """
 
-from typing import Any, TYPE_CHECKING
 import uuid
+from typing import TYPE_CHECKING, Any
+
 from sqlalchemy import Boolean, ForeignKey, Integer, String, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -13,10 +14,10 @@ from app.core.database import Base
 from app.models.base import TimestampMixin, UUIDPrimaryKeyMixin
 
 if TYPE_CHECKING:
+    from app.models.audit import AuditLog
+    from app.models.billing import Invoice
     from app.models.tenant import Organization, Role
     from app.models.ticket import Ticket, TicketNote
-    from app.models.billing import Invoice
-    from app.models.audit import AuditLog
 
 
 class User(Base, UUIDPrimaryKeyMixin, TimestampMixin):
@@ -51,7 +52,7 @@ class User(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # Relationships
     organization: Mapped["Organization"] = relationship("Organization", back_populates="users")
     role: Mapped["Role"] = relationship("Role", back_populates="users")
-    
+
     # 1:1 link to customer profile (uselist=False)
     customer: Mapped["Customer | None"] = relationship(
         "Customer",

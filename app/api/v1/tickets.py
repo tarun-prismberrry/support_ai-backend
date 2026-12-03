@@ -10,11 +10,11 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, or_, select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.dependencies import UserContext, get_current_user, require_permission
+from app.core.dependencies import UserContext, get_current_user
 from app.models.ticket import Ticket, TicketMessage
 from app.models.user import Customer
 from app.schemas.ticket import (

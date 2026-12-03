@@ -11,10 +11,10 @@ role without BYPASSRLS) to prove kernel-level policy enforcement.
 from __future__ import annotations
 
 import uuid
+
 import pytest
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import async_session_factory, set_db_tenant_context
 from app.core.dependencies import get_current_user, invalidate_user_cache

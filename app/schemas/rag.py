@@ -5,10 +5,10 @@ Defines request/response contracts for multi-chunk articles and pgvector search.
 
 from __future__ import annotations
 
-from datetime import datetime
 import math
-from typing import Any, Literal, Optional
 import uuid
+from datetime import datetime
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 

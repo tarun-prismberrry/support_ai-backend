@@ -6,6 +6,7 @@ Verifies /auth/login, /auth/me, invalid credentials, and Redis Cache-Aside behav
 from __future__ import annotations
 
 import uuid
+
 import pytest
 from httpx import AsyncClient
 

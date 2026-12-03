@@ -279,7 +279,10 @@ async def issue_refund(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
                     "code": "REQUIRES_APPROVAL",
-                    "message": f"Refund amount ${payload.amount} exceeds threshold $100.00 and requires an admin approval token",
+                    "message": (
+                        f"Refund amount ${payload.amount} exceeds threshold $100.00 "
+                        "and requires an admin approval token"
+                    ),
                 },
             )
 
@@ -294,11 +297,11 @@ async def issue_refund(
         try:
             token_expires_at = int(token_expires_at_str)
             approver_uuid = uuid.UUID(approver_id_str)
-        except ValueError:
+        except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Malformed parameters in approval token",
-            )
+            ) from exc
 
         # Check expiry (< 15 min TTL)
         if int(time.time()) > token_expires_at:

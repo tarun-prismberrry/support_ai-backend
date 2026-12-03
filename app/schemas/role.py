@@ -5,9 +5,9 @@ Defines payloads for dynamic RBAC creation, mutation, and serialization.
 
 from __future__ import annotations
 
+import uuid
 from datetime import datetime
 from typing import Optional
-import uuid
 
 from pydantic import BaseModel, ConfigDict, Field
 
