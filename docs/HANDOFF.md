@@ -1,11 +1,13 @@
 # Microservice Handoff & Integration Runbook
 
 **Service**: Multi-Tenant B2B Customer Support AI — Backend & Database  
-**Author**: Tarun Saini (Backend & Database Intern)  
-**Status**: Production Ready & Fully Tested (24/24 Integration Tests Passing)  
+**Author**: Tarun Saini (Backend & Database)  
+**Status**: Production Ready & Fully Tested (53/53 Integration & RLS Tests Passing, Runtime `app_user` RLS Enforced)  
 **Base URL**: `http://localhost:8000/api/v1`  
-**Database Host**: `localhost:5432` (`support_ai_db`)  
-**Redis Host**: `localhost:6379`
+**Database Host (Backend-Owned `public` Schema)**: `localhost:5432` (`support_ai_db`)  
+**Redis Host**: `localhost:6379`  
+
+> **Integration Rule (v3.1):** MCP (`cp-mcp_service`) and RAG (`cp-rag_service`) MUST integrate solely through the REST APIs below using `Authorization: Bearer <token>`. Do **not** connect directly to PostgreSQL `public` tables as `postgres:postgres`. Only LangGraph (`cp-agent_orchestrator`) connects directly to PostgreSQL — and strictly to its isolated `orchestrator` schema as `orchestrator_user`.
 
 ---
 
@@ -100,11 +102,11 @@ curl -X GET http://localhost:8000/api/v1/auth/me \
 
 ---
 
-## 3. Pulkit Singla — MCP Tools Integration Runbook
+## 3. Pulkit Singla — MCP Tools Integration Runbook (REST-Only Delegation)
 
-All 6 canonical MCP tools map directly to REST endpoints under `/api/v1/`.
+All 6 canonical MCP tools map directly to REST endpoints under `/api/v1/` with `Authorization: Bearer <token>`.
 
-### Tool 1: `get_customer_invoices`
+### Tool 1: `get_customer_invoices` (Supporting Billing Lookup)
 * **Route**: `GET /api/v1/invoices`
 * **Auth**: Bearer token (Customer Charlie sees own invoices; Staff Bob sees all Org A invoices).
 * **Sample Request**:
@@ -125,7 +127,8 @@ All 6 canonical MCP tools map directly to REST endpoints under `/api/v1/`.
       "currency": "USD",
       "status": "paid",
       "refunded_amount": "0.00",
-      "created_at": "2026-11-20T10:00:00Z"
+      "created_at": "2026-11-20T10:00:00Z",
+      "updated_at": "2026-11-20T10:00:00Z"
     }
   ]
   ```
@@ -133,83 +136,110 @@ All 6 canonical MCP tools map directly to REST endpoints under `/api/v1/`.
 ---
 
 ### Tool 2: `issue_refund` (and HITL Approval Workflow)
-* **Route**: `POST /api/v1/invoices/{invoice_id}/refund`
+* **Pre-Approval Route (Admin)**: `POST /api/v1/invoices/{invoice_id}/approve-refund`
+* **Execution Route**: `POST /api/v1/invoices/{invoice_id}/refund`
 * **Rules**:
-  * **Refund <= $100.00**: Directly issued without supervisor approval.
-  * **Refund > $100.00**: Requires Human-in-the-Loop (HITL) supervisor approval.
+  * **Refund <= $100.00**: Directly issued without supervisor approval (`idempotency_key` required).
+  * **Refund > $100.00**: Requires a signed single-use `approval_token` from `POST /api/v1/invoices/{invoice_id}/approve-refund`.
 
-#### Automatic Escalation Case (Amount > $100)
+#### Unapproved Refund > $100 (Triggers HITL Escalation)
 ```bash
 curl -X POST http://localhost:8000/api/v1/invoices/769a2504-7c6c-5950-88f9-6382cfeafd12/refund \
   -H "Authorization: Bearer <bob_token>" \
   -H "Content-Type: application/json" \
-  -d '{"amount": "250.00", "reason": "Customer billing dispute"}'
+  -d '{
+    "amount": "250.00",
+    "reason": "Customer billing dispute",
+    "idempotency_key": "refund-req-20261202-001"
+  }'
 ```
 **HTTP Status: `400 Bad Request`**
 ```json
 {
   "error": {
     "code": "REQUIRES_APPROVAL",
-    "message": "Refund amount ($250.00) exceeds $100.00 threshold and requires supervisor approval.",
-    "details": {
-      "invoice_id": "769a2504-7c6c-5950-88f9-6382cfeafd12",
-      "amount": "250.00",
-      "threshold": "100.00",
-      "approval_token": "eyJhbGciOi..."
-    }
+    "message": "Refund amount $250.00 exceeds threshold $100.00 and requires an admin approval token",
+    "details": null
   }
 }
 ```
 
-#### Supervisor Approval Execution
-Admin (Alice) submits the signed approval token:
-* **Route**: `POST /api/v1/invoices/{invoice_id}/refund/approve`
+#### Step 1 — Supervisor Pre-Approval (Admin Alice)
 ```bash
-curl -X POST http://localhost:8000/api/v1/invoices/769a2504-7c6c-5950-88f9-6382cfeafd12/refund/approve \
+curl -X POST http://localhost:8000/api/v1/invoices/769a2504-7c6c-5950-88f9-6382cfeafd12/approve-refund \
   -H "Authorization: Bearer <alice_token>" \
   -H "Content-Type: application/json" \
-  -d '{"approval_token": "eyJhbGciOi...", "amount": "250.00"}'
+  -d '{"amount": "250.00"}'
 ```
 **HTTP Status: `200 OK`**
 ```json
 {
-  "id": "769a2504-7c6c-5950-88f9-6382cfeafd12",
-  "status": "refunded",
-  "refunded_amount": "250.00",
-  "amount": "250.00"
+  "invoice_id": "769a2504-7c6c-5950-88f9-6382cfeafd12",
+  "amount": "250.00",
+  "approval_token": "1733142000.aaaaaaa1-1111-1111-1111-111111111111.<hmac_hex>",
+  "expires_at": 1733142000
 }
 ```
-*Token replay protection*: Once approved, the Redis token is deleted. Replaying the token returns `403 Forbidden` (`APPROVAL_TOKEN_INVALID`).
+
+#### Step 2 — Resume & Execute Refund
+```bash
+curl -X POST http://localhost:8000/api/v1/invoices/769a2504-7c6c-5950-88f9-6382cfeafd12/refund \
+  -H "Authorization: Bearer <bob_token>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "amount": "250.00",
+    "reason": "Customer billing dispute",
+    "idempotency_key": "refund-req-20261202-001",
+    "approval_token": "1733142000.aaaaaaa1-1111-1111-1111-111111111111.<hmac_hex>"
+  }'
+```
+**HTTP Status: `200 OK`**
+```json
+{
+  "invoice_id": "769a2504-7c6c-5950-88f9-6382cfeafd12",
+  "amount": "250.00",
+  "status": "refunded",
+  "refunded_amount": "250.00",
+  "remaining_balance": "0.00",
+  "idempotency_key": "refund-req-20261202-001",
+  "audit_log_id": "uuid",
+  "message": "Refund executed successfully"
+}
+```
+*Token replay protection*: Approval token signatures are checked against `audit_logs` on execution; replaying or tampering returns `403 FORBIDDEN`. Repeating the same `idempotency_key` returns the cached `200 OK` result without double-refunding.
 
 ---
 
 ### Tool 3: `create_ticket`
 * **Route**: `POST /api/v1/tickets`
+* **Rules**: Customer callers automatically bind their own `customer_id`; staff callers (`ticket.write:org`) must provide `customer_id` in the same org (`404` if cross-tenant).
 ```bash
 curl -X POST http://localhost:8000/api/v1/tickets \
-  -H "Authorization: Bearer <token>" \
+  -H "Authorization: Bearer <charlie_token>" \
   -H "Content-Type: application/json" \
   -d '{
-    "subject": "System login latency",
+    "title": "System login latency",
     "description": "API responses are taking > 3 seconds during peak hours.",
+    "category": "Technical",
     "priority": "high",
-    "initial_message": "Please investigate our US-East region latency."
+    "channel": "web",
+    "product_name": "Enterprise Cloud Suite"
   }'
 ```
 
 ---
 
-### Tool 4: `get_ticket`
-* **Route**: `GET /api/v1/tickets/{ticket_id}`
-* **Includes**: Ticket metadata, customer details, and full chronological dialogue message history.
+### Tool 4: `get_ticket_details` & `search_tickets`
+* **Detail Route**: `GET /api/v1/tickets/{ticket_id}` (and `GET /api/v1/tickets/{ticket_id}/messages` for dialogue history)
+* **Search Route**: `GET /api/v1/tickets?query=&status=&priority=&category=&limit=10&offset=0`
 ```bash
-curl -X GET http://localhost:8000/api/v1/tickets/c1111111-1111-1111-1111-111111111111 \
-  -H "Authorization: Bearer <token>"
+curl -X GET "http://localhost:8000/api/v1/tickets?query=latency&category=Technical&limit=10" \
+  -H "Authorization: Bearer <bob_token>"
 ```
 
 ---
 
-### Tool 5: `add_ticket_note` (Staff Internal Only)
+### Tool 5: `add_internal_note` (Staff Internal Only)
 * **Route**: `POST /api/v1/tickets/{ticket_id}/notes`
 * **RBAC Rule**: Requires `ticket.note:write`. Customers attempting this endpoint receive `403 FORBIDDEN`.
 ```bash
@@ -223,8 +253,8 @@ curl -X POST http://localhost:8000/api/v1/tickets/c1111111-1111-1111-1111-111111
 
 ### Tool 6: `update_ticket_status`
 * **Route**: `PATCH /api/v1/tickets/{ticket_id}/status`
-* **Valid Status Values**: `open`, `in_progress`, `waiting_customer`, `resolved`, `closed`
-* **RBAC Rule**: Customers can only close their own tickets (`closed`). Only Agents/Admins can transition between `in_progress`, `waiting_customer`, and `resolved`.
+* **Valid Status Values**: `open`, `in_progress`, `resolved`, `closed`
+* **RBAC Rule**: Customers can only close their own resolved tickets (`resolved` -> `closed`). Agents/Admins (`ticket.status:update`) transition per the state machine (`409 CONFLICT` on invalid transitions).
 ```bash
 curl -X PATCH http://localhost:8000/api/v1/tickets/c1111111-1111-1111-1111-111111111111/status \
   -H "Authorization: Bearer <bob_token>" \
@@ -234,49 +264,45 @@ curl -X PATCH http://localhost:8000/api/v1/tickets/c1111111-1111-1111-1111-11111
 
 ---
 
-## 4. Akshit Chandel — RAG / Knowledge Base Integration Runbook
+## 4. Akshit Chandel — RAG / Knowledge Base Integration Runbook (REST-Only Delegation)
 
-### Database Connection
-* **PostgreSQL URL**: `postgresql://postgres:postgres@localhost:5432/support_ai_db`
-* **Table**: `knowledge_base_articles`
-* **Vector Extension**: `pgvector` enabled (`vector` extension)
-* **Dimension**: **384** (`sentence-transformers/all-MiniLM-L6-v2`)
+### Architecture & Vector Specification
+* **Transport**: REST API ONLY (`http://localhost:8000/api/v1/kb` and `/api/v1/kb/search`) with `Authorization: Bearer <token>`. Do **not** connect directly to PostgreSQL `knowledge_base_articles` as `postgres:postgres`.
+* **Model**: `sentence-transformers/all-MiniLM-L6-v2` (**384-dim**, unit-normalized vectors, exact cosine `<=>` distance).
+* **Reranking**: Any optional cross-encoder reranking runs in-process inside `cp-rag_service` (feature-toggled) on the candidates returned by `POST /api/v1/kb/search`.
 
-### Schema Specification
-```sql
-CREATE TABLE knowledge_base_articles (
-    id UUID PRIMARY KEY,
-    org_id UUID NOT NULL REFERENCES organizations(id),
-    document_id UUID NOT NULL,
-    chunk_index INTEGER NOT NULL DEFAULT 0,
-    title VARCHAR(255) NOT NULL,
-    content TEXT NOT NULL,
-    access_level VARCHAR(32) NOT NULL, -- 'public' | 'internal_staff' | 'admin_only'
-    embedding VECTOR(384),            -- 384-dimensional dense vectors
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
+### Ingestion (`POST /api/v1/kb`)
+Requires admin token (`role.manage` or `*`):
+```bash
+curl -X POST http://localhost:8000/api/v1/kb \
+  -H "Authorization: Bearer <alice_token>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "document_id": "11111111-2222-3333-4444-555555555555",
+    "chunk_index": 0,
+    "title": "Refund Policy SOP",
+    "content": "Refunds above $100 require supervisor approval...",
+    "access_level": "internal_staff",
+    "embedding": [0.012, -0.044]
+  }'
 ```
 
-### Performing Semantic Vector Search (`retrieve_kb`)
-Call `/auth/me` with the caller's JWT to get `org_id` and `authorized_kb_tiers`. Then execute:
-
-```sql
-SELECT 
-    document_id,
-    chunk_index,
-    title,
-    content,
-    access_level,
-    1 - (embedding <=> :query_embedding::vector) AS similarity_score
-FROM knowledge_base_articles
-WHERE org_id = :caller_org_id
-  AND access_level = ANY(:authorized_kb_tiers)
-ORDER BY embedding <=> :query_embedding::vector ASC
-LIMIT :limit;
+### Semantic Retrieval (`POST /api/v1/kb/search`)
+Embed the user query string into a 384-dim unit vector and delegate retrieval to the backend (PostgreSQL RLS + `authorized_kb_tiers` are enforced automatically):
+```bash
+curl -X POST http://localhost:8000/api/v1/kb/search \
+  -H "Authorization: Bearer <token>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "query_embedding": [0.012, -0.044],
+    "limit": 5,
+    "min_similarity": null,
+    "sibling_window": 0
+  }'
 ```
-
-*Notes on Multi-Chunk Articles*:
-Seeded articles include multi-chunk documents (e.g., Refund Policy SOP broken into `chunk_index` 0, 1, 2) with distinct embeddings to test chunk retrieval and reranking.
+* **Pure Vector Baseline**: Omit `query` (`null`) when sending `query_embedding` (passing `query` adds an `ILIKE` filter).
+* **`min_similarity` (Optional, default `null`)**: Float in `[0.0, 1.0]`. Filters `(1 - cosine_distance) >= min_similarity` before `limit`.
+* **`sibling_window` (Optional, default `0`, max `3`)**: Expands each primary hit with `[chunk_index - w, chunk_index + w]` in ascending chunk order (`is_sibling: true` on expanded neighbors), strictly enforcing `org_id` and `authorized_kb_tiers`.
 
 ---
 
@@ -309,9 +335,9 @@ stateDiagram-v2
     AgentTriage --> ExecuteDirect: Refund <= $100
     ExecuteDirect --> [*]: Refund Success
 
-    AgentTriage --> InterruptNode: Refund > $100
-    InterruptNode --> WaitSupervisor: Pause Graph & surface approval_token
-    WaitSupervisor --> SupervisorApproved: Admin calls /refund/approve
+    AgentTriage --> InterruptNode: Refund > $100 (400 REQUIRES_APPROVAL)
+    InterruptNode --> WaitSupervisor: Pause Graph & request Admin approval
+    WaitSupervisor --> SupervisorApproved: Admin calls /approve-refund & resume /refund
     WaitSupervisor --> SupervisorRejected: Supervisor declines
     SupervisorApproved --> [*]: Graph Resumes & Emits Success
     SupervisorRejected --> [*]: Graph Resumes & Emits Rejection
@@ -335,13 +361,12 @@ All endpoints strictly adhere to this JSON format on failures:
 ### Canonical Error Codes
 | HTTP Status | Error Code | Description |
 |---|---|---|
-| `400 Bad Request` | `VALIDATION_ERROR` | Schema validation error |
-| `400 Bad Request` | `REQUIRES_APPROVAL` | Refund exceeds threshold ($100) |
-| `400 Bad Request` | `REFUND_EXCEEDS_BALANCE` | Refund requested exceeds remaining balance |
-| `401 Unauthorized`| `UNAUTHORIZED` | Invalid or expired JWT token |
-| `403 Forbidden`   | `FORBIDDEN` | Missing required RBAC permission |
-| `403 Forbidden`   | `APPROVAL_TOKEN_INVALID` | Stale, tampered, or already-used HITL approval token |
-| `404 Not Found`   | `NOT_FOUND` | Resource does not exist or belongs to another tenant |
-| `409 Conflict`    | `STATE_CONFLICT` | Illegal ticket status transition |
-| `500 Server Error`| `INTERNAL_ERROR` | Unhandled backend exception |
+| `400 Bad Request` | `BAD_REQUEST` | Business-rule failure (e.g., refund exceeds remaining balance) |
+| `400 Bad Request` | `REQUIRES_APPROVAL` | Refund exceeds threshold ($100) and requires `approval_token` |
+| `401 Unauthorized` | `UNAUTHORIZED` | Invalid, missing, or expired JWT token / disabled account |
+| `403 Forbidden` | `FORBIDDEN` | Missing RBAC permission or invalid/expired/replayed `approval_token` |
+| `404 Not Found` | `NOT_FOUND` | Resource does not exist or belongs to another tenant |
+| `409 Conflict` | `CONFLICT` | Illegal ticket status transition or duplicate resource |
+| `422 Unprocessable` | `VALIDATION_ERROR` | Request schema validation failed |
+| `500 Server Error` | `INTERNAL_ERROR` | Unhandled backend exception |
 | `503 Unavailable` | `SERVICE_UNAVAILABLE` | Database or Redis readiness probe failed |

@@ -1,6 +1,9 @@
-# Multi-Tenant B2B Customer Support AI — Shared Team Contract (v3.0 Locked)
+# Multi-Tenant B2B Customer Support AI — Shared Team Contract (v3.1 Locked)
 **Maintainer:** Tarun Saini (Backend & Database)  
 **Stakeholders:** Pulkit Singla (MCP), Akshit Chandel (RAG), Shashank Pathania (LangGraph)
+
+> **v3.1 Architecture Rule (Zero Direct DB SQL for Business Tables):**  
+> `agentic-backend` is the sole owner of the PostgreSQL `public` schema and connects as non-superuser `app_user` with `FORCE ROW LEVEL SECURITY` enabled. Both **MCP (`cp-mcp_service`)** and **RAG (`cp-rag_service`)** MUST integrate exclusively via authenticated REST calls (`Authorization: Bearer <token>`) and NEVER connect directly to `public` tables as `postgres:postgres`. **LangGraph (`cp-agent_orchestrator`)** accesses only its dedicated `orchestrator` schema via `orchestrator_user` for state checkpoints.
 
 ---
 
@@ -14,6 +17,7 @@ All unit tests, local mocks, and integration suites across all 4 repositories MU
 | **Bob** | `bbbbbbb1-1111-1111-1111-111111111111` | `null` | `11111111-1111-1111-1111-111111111111` | Org A | `Support_Agent` | `bob@orga.com` |
 | **Charlie** | `ccccccc1-1111-1111-1111-111111111111` | `ccccccc2-2222-2222-2222-222222222222` | `11111111-1111-1111-1111-111111111111` | Org A | `End_Customer` | `charlie@customer.com` |
 | **Dave** | `ddddddd2-2222-2222-2222-222222222222` | `null` | `22222222-2222-2222-2222-222222222222` | Org B | `Org_Admin` | `dave@orgb.com` |
+| **Eve** | `eeeeeee1-1111-1111-1111-111111111111` | `eeeeeee2-2222-2222-2222-222222222222` | `22222222-2222-2222-2222-222222222222` | Org B | `End_Customer` | `eve@customer-b.com` |
 
 ---
 
@@ -37,14 +41,15 @@ To guarantee instant permission revocation and support custom roles per company,
 }
 ```
 
-### C. User Context Resolution (`GET /auth/me`)
-1. **Flow:** LangGraph calls `GET /auth/me` once at the start of a user session.
-2. **Caching & Instant Revocation:** Backend caches resolved identity in Redis (`user:{user_id}:context`, TTL 5 minutes). When an administrator edits a role or user permissions, the backend immediately deletes the Redis key, providing zero-lag permission updates.
+### C. User Context Resolution (`GET /api/v1/auth/me`)
+1. **Flow:** LangGraph calls `GET /api/v1/auth/me` once at the start of a user session.
+2. **Caching & Instant Revocation:** Backend caches resolved identity in Redis (`cache:user:{user_id}`, TTL 5 minutes). When an administrator edits a role or permissions via `/api/v1/roles`, the backend immediately deletes affected Redis keys, providing zero-lag permission updates.
 3. **Disabled Users:** If `users.is_active = FALSE`, `/auth/me` returns `401 UNAUTHORIZED` (`"Account is disabled"`).
 4. **Response Schema:**
 ```json
 {
   "id": "aaaaaaa1-1111-1111-1111-111111111111",
+  "user_id": "aaaaaaa1-1111-1111-1111-111111111111",
   "email": "alice@orga.com",
   "full_name": "Alice Admin",
   "org_id": "11111111-1111-1111-1111-111111111111",
@@ -144,75 +149,83 @@ CREATE TABLE role_permissions (
 
 ---
 
-## 5. Akshit (RAG) — Chunked Vector Store & `retrieve_kb` Tool
+## 5. Akshit (RAG) — REST-Delegated Vector Store & `retrieve_kb` Tool
 
-**Table:** `knowledge_base_articles`
-```sql
-CREATE TABLE knowledge_base_articles (
-    id UUID PRIMARY KEY,
-    org_id UUID NOT NULL REFERENCES organizations(id),
-    document_id UUID NOT NULL,
-    chunk_index INTEGER NOT NULL DEFAULT 0,
-    title VARCHAR(255) NOT NULL,
-    content TEXT NOT NULL,
-    access_level VARCHAR(32) NOT NULL, -- 'public' | 'internal_staff' | 'admin_only'
-    embedding VECTOR(384),            -- all-MiniLM-L6-v2
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE INDEX idx_kb_lookup ON knowledge_base_articles (org_id, access_level);
-```
+**Owned Table:** `knowledge_base_articles` (managed solely by `agentic-backend` with `FORCE ROW LEVEL SECURITY` via `app_user`).
+- **Vector Specification:** `sentence-transformers/all-MiniLM-L6-v2`, **384** dimensions, unit-normalized vectors, exact cosine distance (`<=>`) for MVP corpus (`HNSW`/`IVFFlat` and `tsvector` FTS deferred until evaluation corpus scales).
+- **Transport Rule (REST-Only Delegation):** `cp-rag_service` MUST NOT open direct SQL connections (`postgres:postgres`) to `knowledge_base_articles`. All ingestion and retrieval pass through `agentic-backend` with `Authorization: Bearer <token>`:
+  - **Ingestion:** `POST /api/v1/kb` (requires `role.manage` or `*`).
+  - **Retrieval (`retrieve_kb`):** RAG embeds the user query string into a 384-dim vector and calls `POST /api/v1/kb/search`.
+  - **Optional Reranking:** Any neural cross-encoder reranking runs in-process inside `cp-rag_service` (behind a config toggle) over the candidate chunks returned by `POST /api/v1/kb/search`.
 
-### Tool Contract: `retrieve_kb`
-- **Inputs:** `query: str`, `limit: Optional[int] = 5`
-- **Output:**
+### REST Contract: `POST /api/v1/kb/search` (`retrieve_kb`)
+- **Request Body:**
+  ```json
+  {
+    "query": null,
+    "query_embedding": [0.012, -0.044, "... (384 floats)"],
+    "access_level": null,
+    "limit": 5,
+    "min_similarity": null,
+    "sibling_window": 0
+  }
+  ```
+  - **Pure Vector Baseline (Recommended Default):** Pass `query_embedding` and omit `query` (`null`).
+  - **Optional `ILIKE` / Hybrid Filter:** Passing `query` without `query_embedding` runs keyword-only fallback; passing both applies `ILIKE` filtering prior to cosine ranking.
+  - **`min_similarity` (Optional, default `null`):** Float in `[0.0, 1.0]` filtering `(1.0 - cosine_distance) >= min_similarity`. Requires `query_embedding`.
+  - **`sibling_window` (Optional, default `0`, max `3`):** Expands each primary hit with `[chunk_index - w, chunk_index + w]` from the same `document_id` while strictly preserving `org_id` RLS and `authorized_kb_tiers`.
+- **Response (`200 OK`):**
   ```json
   {
     "results": [
       {
+        "id": "uuid",
         "document_id": "uuid",
         "chunk_index": 14,
         "title": "Refund Policy SOP",
         "content": "Refunds above $100 require supervisor approval within 3 business days...",
         "access_level": "internal_staff",
-        "similarity_score": 0.892
+        "similarity_score": 0.892,
+        "is_sibling": false
       }
     ]
   }
   ```
-- **Security Rule:** Query uses the caller's resolved `authorized_kb_tiers` from `/auth/me`:  
-  `WHERE org_id = $1 AND access_level = ANY($2)`
+- **Security Rule:** Backend enforces PostgreSQL RLS (`app.current_org_id`) and filters `WHERE org_id = caller.org_id AND access_level IN authorized_kb_tiers` (resolved from `GET /api/v1/auth/me`). Requests explicitly naming an unauthorized `access_level` return `403 FORBIDDEN`.
 
 ---
 
-## 6. Pulkit & Shashank — The 6 Canonical MCP Tools
+## 6. Pulkit & Shashank — The 6 Canonical MCP Tools (REST-Only Delegation)
+
+All MCP tools in `cp-mcp_service` delegate to `agentic-backend` over HTTP using the caller's `Authorization: Bearer <token>` header (never direct SQL).
 
 ### 1. `get_ticket_details`
-- **Inputs:** `ticket_id: UUID`
-- **Output:** Complete Ticket JSON object.
-- **Permissions:** Staff with `ticket.read:org` sees any org ticket. Customer with `ticket.read:own` sees only own tickets (`customer_id` match).
+- **REST Endpoint:** `GET /api/v1/tickets/{ticket_id}` (and `GET /api/v1/tickets/{ticket_id}/messages` for dialogue history).
+- **Permissions:** Staff with `ticket.read:org` sees any org ticket. Customer with `ticket.read:own` sees only own tickets (`customer_id` match). Cross-tenant returns `404 NOT_FOUND`.
 
 ### 2. `search_tickets`
-- **Inputs:** `query: str`, `status: Optional[str]`, `limit: Optional[int] = 10` (max 50)
-- **Output:** `list[Ticket]`
-- **Search Scope:** Case-insensitive substring search matching against `title` and `description` via PostgreSQL `ILIKE`.
+- **REST Endpoint:** `GET /api/v1/tickets?query=&status=&priority=&category=&limit=10&offset=0`
+- **Search Scope:** Case-insensitive substring search matching `title` and `description` via PostgreSQL `ILIKE`, plus optional `status`, `priority`, and `category` filters.
 
 ### 3. `create_ticket`
-- **Inputs:** `title: str`, `description: str`, `category: str`, `priority: Optional[str] = "medium"`, `customer_id: Optional[UUID] = None`
-- **Output:** Newly created `Ticket` object (status: `"open"`).
+- **REST Endpoint:** `POST /api/v1/tickets`
+- **Inputs:** `title: str`, `description: str`, `category: str`, `priority: Optional[str] = "medium"`, `channel: Optional[str] = "web"`, `product_name: Optional[str] = None`, `customer_id: Optional[UUID] = None`
+- **Output:** Newly created `Ticket` object (`201 Created`, status: `"open"`).
 - **Rules:**
   - Customer caller: `customer_id` bound automatically from JWT; argument ignored.
-  - Staff caller: requires `ticket.write:org`; `customer_id` validated against staff `org_id` (invalid/cross-tenant returns `404 NOT_FOUND`).
+  - Staff caller: requires `ticket.write:org`; `customer_id` is required (`422` if omitted) and validated against staff `org_id` (invalid/cross-tenant returns `404 NOT_FOUND`).
 
 ### 4. `update_ticket_status`
-- **Inputs:** `ticket_id: UUID`, `status: str`
-- **Output:** Updated `Ticket` object.
+- **REST Endpoint:** `PATCH /api/v1/tickets/{ticket_id}/status`
+- **Inputs:** `status: str` (`open | in_progress | resolved | closed`), `resolution: Optional[str] = None`
 - **Permissions & Lifecycle Rules:**
-  - Staff with `ticket.status:update`: can perform valid state transitions (`open` -> `in_progress`, `in_progress` -> `resolved`, `resolved` -> `closed`, `closed` -> `in_progress`).
+  - Staff with `ticket.status:update`: `open` -> `in_progress | resolved | closed`, `in_progress` -> `resolved | closed | open`, `resolved` -> `closed | in_progress`, `closed` -> `in_progress`. Invalid transitions return `409 CONFLICT`.
   - Customer: **Allowed ONLY if** updating own ticket from `resolved` -> `closed`. All other transitions return `403 FORBIDDEN`.
 
 ### 5. `add_internal_note`
-- **Inputs:** `ticket_id: UUID`, `note: str`
-- **Output:** 
+- **REST Endpoint:** `POST /api/v1/tickets/{ticket_id}/notes`
+- **Inputs:** `note: str`
+- **Output (`201 Created`):**
   ```json
   {
     "id": "uuid",
@@ -226,20 +239,21 @@ CREATE INDEX idx_kb_lookup ON knowledge_base_articles (org_id, access_level);
 - **Permissions:** Staff with `ticket.note:write`. Customer -> `403 FORBIDDEN`.
 
 ### 6. `issue_refund` & Complete HITL Workflow
-- **Inputs:** `invoice_id: UUID`, `amount: Decimal` (stringified, e.g. `"250.00"`), `reason: str`, `idempotency_key: str`, `approval_token: Optional[str] = None`
+- **REST Endpoints:**
+  - Pre-Approval (Admin): `POST /api/v1/invoices/{invoice_id}/approve-refund` (`{"amount": "250.00"}`) -> returns `{invoice_id, amount, approval_token, expires_at}`.
+  - Refund Execution: `POST /api/v1/invoices/{invoice_id}/refund` (`amount`, `reason`, `idempotency_key`, optional `approval_token`).
 - **HITL Approval Workflow (Amount > 100.00):**
-  1. LangGraph detects `amount > 100.00` and interrupts execution.
-  2. Alice (`Org_Admin`) reviews and clicks "Approve".
-  3. Client calls `POST /invoices/{id}/approve-refund`.
-  4. Backend verifies Alice has `refund.issue` permission and returns a signed single-use HMAC token:
-     `token = HMAC_SHA256(JWT_SECRET_KEY, f"{invoice_id}:{amount}:{org_id}:{alice_user_id}:{expires_at}")` (TTL: 15 minutes).
-  5. LangGraph resumes and calls `issue_refund(..., approval_token=token)`.
+  1. LangGraph detects `amount > 100.00` (or backend rejects missing `approval_token` with `400 BAD_REQUEST` / `code: "REQUIRES_APPROVAL"`) and interrupts execution.
+  2. Alice (`Org_Admin`) reviews and approves via `POST /api/v1/invoices/{invoice_id}/approve-refund`.
+  3. Backend verifies Alice has `refund.issue` permission and returns a signed single-use HMAC token:
+     `{expires_at}.{alice_user_id}.{HMAC_SHA256(JWT_SECRET_KEY, f"{invoice_id}:{amount}:{org_id}:{alice_user_id}:{expires_at}")}` (TTL: 15 minutes).
+  4. LangGraph resumes and calls `POST /api/v1/invoices/{invoice_id}/refund` with `approval_token`.
 - **Backend Defense-in-Depth Checks:**
-  1. Idempotency Check FIRST: If `idempotency_key` already executed, return cached refund response with `200 OK`.
+  1. Idempotency Check FIRST (Redis + `audit_logs`): If `idempotency_key` already executed, return cached refund response with `200 OK`.
   2. Permission: Caller must have `refund.issue`.
-  3. If `amount > 100.00`: Verify `approval_token` signature and ensure token is not expired (< 15 min).
-  4. Amount check: `amount > 0.00` and `<= remaining unrefunded balance`.
-  5. Atomic Transaction: Mark invoice refunded, consume approval token, record in `AUDIT_LOGS`.
+  3. If `amount > 100.00`: Verify `approval_token` signature, expiry (< 15 min), and single-use consumption in `audit_logs` (invalid/expired/replayed returns `403 FORBIDDEN`).
+  4. Amount check: `amount > 0.00` and `<= remaining unrefunded balance` (`400 BAD_REQUEST` otherwise).
+  5. Atomic Transaction: Lock invoice (`SELECT ... FOR UPDATE`), update `refunded_amount`/`status`, and record in `audit_logs`.
 
 ---
 
@@ -281,5 +295,5 @@ To guarantee tenant isolation and RBAC before Week 3 integration, the test suite
 | **Customer Reading Notes** | Charlie (Customer) | `GET /tickets/{id}/notes` | `403 FORBIDDEN` |
 | **Customer Closing Other's Ticket** | Charlie | `update_ticket_status(other_id, "closed")` | `404 NOT_FOUND` |
 | **Customer Reopening Ticket** | Charlie | `update_ticket_status(own_id, "in_progress")` | `403 FORBIDDEN` |
-| **Unapproved Refund > $100** | Alice (Admin) | `POST /invoices/{id}/refund` (no approval) | `403 FORBIDDEN` |
-| **Tampered / Replayed Approval** | Alice (Admin) | Reusing approval token on different invoice | `403 FORBIDDEN` |
+| **Unapproved Refund > $100** | Alice / Bob | `POST /api/v1/invoices/{id}/refund` (no approval) | `400 BAD_REQUEST` (`REQUIRES_APPROVAL`) |
+| **Tampered / Replayed Approval** | Alice (Admin) | Reusing approval token on same/different invoice | `403 FORBIDDEN` |
