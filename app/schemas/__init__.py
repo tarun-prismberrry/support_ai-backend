@@ -3,6 +3,7 @@ Pydantic Schemas Package.
 Exports all request/response models.
 """
 
+from app.schemas.audit import AuditLogResponse
 from app.schemas.auth import LoginRequest, TokenResponse
 from app.schemas.billing import (
     ApproveRefundRequest,
@@ -40,10 +41,15 @@ from app.schemas.ticket import (
     TicketResponse,
     TicketStatusUpdate,
 )
+from app.schemas.user import UserCreate, UserResponse, UserUpdate
 
 __all__ = [
+    "AuditLogResponse",
     "LoginRequest",
     "TokenResponse",
+    "UserCreate",
+    "UserUpdate",
+    "UserResponse",
     "CustomerCreate",
     "CustomerUpdate",
     "CustomerUpdateSelf",

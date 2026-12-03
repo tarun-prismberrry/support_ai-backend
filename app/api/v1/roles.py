@@ -14,6 +14,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.audit import record_audit_log
 from app.core.database import get_db
 from app.core.dependencies import (
     UserContext,
@@ -147,6 +148,16 @@ async def create_role(
     for perm in found_perms:
         db.add(RolePermission(role_id=new_role.id, permission_id=perm.id))
 
+    record_audit_log(
+        db,
+        org_id=current_user.org_id,
+        actor_id=current_user.user_id,
+        action="role.create",
+        resource_type="roles",
+        resource_id=new_role.id,
+        details={"name": new_role.name, "permissions": sorted(found_slugs)},
+    )
+
     await db.commit()
     await db.refresh(new_role)
 
@@ -279,6 +290,21 @@ async def update_role(
         for user_id in user_ids_res.scalars().all():
             await invalidate_user_cache(user_id)
 
+    record_audit_log(
+        db,
+        org_id=current_user.org_id,
+        actor_id=current_user.user_id,
+        action="role.update",
+        resource_type="roles",
+        resource_id=role.id,
+        details={
+            "name": role.name,
+            "updated_name": payload.name is not None,
+            "updated_description": payload.description is not None,
+            "updated_permissions": sorted(new_slugs) if payload.permission_slugs is not None else None,
+        },
+    )
+
     await db.commit()
     await db.refresh(role)
 
@@ -339,11 +365,22 @@ async def delete_role(
             detail=f"Cannot delete role with {assigned_count} active assigned user(s)",
         )
 
+    role_name = role.name
     await db.delete(role)
+    record_audit_log(
+        db,
+        org_id=current_user.org_id,
+        actor_id=current_user.user_id,
+        action="role.delete",
+        resource_type="roles",
+        resource_id=role_id,
+        details={"name": role_name},
+    )
+
     await db.commit()
 
     return {
         "status": "deleted",
         "role_id": str(role_id),
-        "name": role.name,
+        "name": role_name,
     }

@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.audit import record_audit_log
 from app.core.database import get_db
 from app.core.dependencies import UserContext, get_current_user, require_permission
 from app.models.rag import KnowledgeBaseArticle
@@ -281,6 +282,20 @@ async def create_kb_article(
         embedding=payload.embedding,
     )
     db.add(article)
+    record_audit_log(
+        db,
+        org_id=current_user.org_id,
+        actor_id=current_user.user_id,
+        action="kb.create",
+        resource_type="knowledge_base_articles",
+        resource_id=article.id,
+        details={
+            "document_id": str(article.document_id),
+            "chunk_index": article.chunk_index,
+            "access_level": article.access_level,
+            "title": article.title,
+        },
+    )
     await db.commit()
     await db.refresh(article)
     return article
@@ -357,6 +372,19 @@ async def update_kb_article(
     if payload.embedding is not None:
         article.embedding = payload.embedding
 
+    record_audit_log(
+        db,
+        org_id=current_user.org_id,
+        actor_id=current_user.user_id,
+        action="kb.update",
+        resource_type="knowledge_base_articles",
+        resource_id=article.id,
+        details={
+            "document_id": str(article.document_id),
+            "access_level": article.access_level,
+            "updated_fields": sorted(payload.model_fields_set),
+        },
+    )
     await db.commit()
     await db.refresh(article)
     return article
@@ -386,6 +414,15 @@ async def delete_kb_document(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Knowledge base document not found in this organization",
         )
+    record_audit_log(
+        db,
+        org_id=current_user.org_id,
+        actor_id=current_user.user_id,
+        action="kb.document_delete",
+        resource_type="knowledge_base_articles",
+        resource_id=document_id,
+        details={"document_id": str(document_id), "chunks_deleted": deleted_count},
+    )
     await db.commit()
     return {
         "status": "deleted",
@@ -419,7 +456,17 @@ async def delete_kb_article(
             detail="Knowledge base article not found in this organization",
         )
 
+    doc_id = article.document_id
     await db.delete(article)
+    record_audit_log(
+        db,
+        org_id=current_user.org_id,
+        actor_id=current_user.user_id,
+        action="kb.delete",
+        resource_type="knowledge_base_articles",
+        resource_id=article_id,
+        details={"document_id": str(doc_id)},
+    )
     await db.commit()
     return {
         "status": "deleted",

@@ -15,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app.api.v1.audit_logs import router as audit_logs_router
 from app.api.v1.auth import router as auth_router
 from app.api.v1.customers import router as customers_router
 from app.api.v1.health import router as health_router
@@ -23,6 +24,7 @@ from app.api.v1.kb import router as kb_router
 from app.api.v1.notes import router as notes_router
 from app.api.v1.roles import router as roles_router
 from app.api.v1.tickets import router as tickets_router
+from app.api.v1.users import router as users_router
 from app.core.config import get_settings
 from app.core.database import engine
 from app.core.redis import close_redis_pool
@@ -107,25 +109,23 @@ def create_app() -> FastAPI:
             },
         )
     # Mount routers at both root and /api/v1 prefix for backwards compatibility and API versioning
+    routers = (
+        health_router,
+        auth_router,
+        tickets_router,
+        notes_router,
+        invoices_router,
+        roles_router,
+        customers_router,
+        kb_router,
+        users_router,
+        audit_logs_router,
+    )
     api_v1 = APIRouter(prefix="/api/v1")
-    api_v1.include_router(health_router)
-    api_v1.include_router(auth_router)
-    api_v1.include_router(tickets_router)
-    api_v1.include_router(notes_router)
-    api_v1.include_router(invoices_router)
-    api_v1.include_router(roles_router)
-    api_v1.include_router(customers_router)
-    api_v1.include_router(kb_router)
+    for r in routers:
+        api_v1.include_router(r)
+        application.include_router(r)
     application.include_router(api_v1)
-
-    application.include_router(health_router)
-    application.include_router(auth_router)
-    application.include_router(tickets_router)
-    application.include_router(notes_router)
-    application.include_router(invoices_router)
-    application.include_router(roles_router)
-    application.include_router(customers_router)
-    application.include_router(kb_router)
     return application
 
 
