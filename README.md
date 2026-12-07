@@ -12,10 +12,10 @@ Production-grade, multi-tenant B2B Customer Support AI backend service. Provides
 
 ## 📌 Architectural Highlights
 
-* **Multi-Tenant Data Isolation:** Shared Database + Shared Schema pattern backed by native PostgreSQL **Row-Level Security (RLS)** (`SET LOCAL app.current_org_id = ...`) to guarantee zero cross-tenant data leaks.
-* **Dynamic RBAC & Lean JWTs:** Stateless tokens carrying only identity claims (`sub`, `user_id`). Permissions are stored in dynamic JSONB roles and cached in Redis with instant zero-lag revocation.
+* **Multi-Tenant Data Isolation:** Shared Database + Shared Schema pattern backed by native PostgreSQL **Row-Level Security (RLS)** (`SET LOCAL app.current_org_id = ...`) enforced at runtime via non-superuser `app_user`.
+* **Dynamic RBAC & Lean JWTs:** Stateless tokens carrying only identity claims (`sub`, `user_id`). Permissions are stored in normalized 3NF tables (`permissions`, `roles`, `role_permissions`) and cached in Redis with instant zero-lag revocation.
 * **HITL Financial Safety:** Defense-in-depth refund execution requiring signed HMAC approval tokens for amounts $> \$100.00$.
-* **Integrated Vector Storage:** Native 384-dimensional embeddings stored via `pgvector` for semantic knowledge base retrieval.
+* **Integrated Vector Storage:** Native 384-dimensional embeddings (`all-MiniLM-L6-v2`) stored via `pgvector` for tier-scoped semantic knowledge base retrieval.
 * **Asynchronous High Concurrency:** Built with modern Python `asyncio`, `asyncpg`, and SQLAlchemy 2.0 type-annotated Declarative Mappings.
 
 ---
@@ -32,18 +32,20 @@ agentic-backend/
 │   │   ├── database.py       # Async SQLAlchemy engine & session factory
 │   │   ├── dependencies.py   # FastAPI auth & tenant context injection
 │   │   └── security.py       # bcrypt hashing & Lean JWT encode/decode
-│   ├── models/               # SQLAlchemy 2.0 Relational Models (10 tables)
+│   ├── models/               # SQLAlchemy 2.0 Relational Models (11 tables)
 │   │   ├── audit.py          # WORM immutable audit logs
 │   │   ├── base.py           # UUID primary key & timestamp mixins
 │   │   ├── billing.py        # Invoices & financial refund tracking
-│   │   ├── rag.py            # Knowledge base articles & 1536-dim vectors
-│   │   ├── tenant.py         # Organizations & dynamic RBAC Roles
+│   │   ├── rag.py            # Knowledge base articles & 384-dim vectors
+│   │   ├── tenant.py         # Organizations & 3NF dynamic RBAC (roles/permissions)
 │   │   ├── ticket.py         # Tickets, public dialogue & staff whispers
 │   │   └── user.py           # User credentials & customer profiles
 │   ├── schemas/              # Pydantic v2 request/response schemas
 │   └── main.py               # Application factory & lifespan handlers
 ├── docs/                     # Architecture & Integration Contracts
-│   ├── CONTRACTS.md          # Multi-service locked contracts (v3.0)
+│   ├── CONTRACTS.md          # Multi-service locked contracts (v3.1)
+│   ├── HANDOFF.md            # Integration runbook & curl examples
+│   ├── openapi.json          # Exported OpenAPI 3.1 schema (/api/v1/*)
 │   ├── er_diagram.md         # Mermaid interactive relational ER diagram
 │   └── er_diagram.svg        # Vector graphic schema visualizer
 ├── .env.example              # 12-Factor environment configuration template
@@ -101,34 +103,36 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 ### Fixed Test Identities (Development & Testing)
 | Persona | User ID (UUID) | Tenant (`org_id`) | Role | Purpose |
 |---|---|---|---|---|
-| **Alice** | `a0000000-0000-0000-0000-000000000001` | Org A (`11111111-...`) | `Org_Admin` | High-privilege admin, refund approver |
-| **Bob** | `a0000000-0000-0000-0000-000000000002` | Org A (`11111111-...`) | `Support_Agent` | Front-line agent, ticket & note writer |
-| **Charlie** | `a0000000-0000-0000-0000-000000000003` | Org A (`11111111-...`) | `End_Customer` | Ticket creator, public dialogue reader |
-| **Dave** | `b0000000-0000-0000-0000-000000000004` | Org B (`22222222-...`) | `Org_Admin` | Cross-tenant negative isolation test target |
+| **Alice** | `aaaaaaa1-1111-1111-1111-111111111111` | Org A (`11111111-...`) | `Org_Admin` | High-privilege admin, refund approver |
+| **Bob** | `bbbbbbb1-1111-1111-1111-111111111111` | Org A (`11111111-...`) | `Support_Agent` | Front-line agent, ticket & note writer |
+| **Charlie** | `ccccccc1-1111-1111-1111-111111111111` | Org A (`11111111-...`) | `End_Customer` | Ticket creator, public dialogue reader |
+| **Dave** | `ddddddd2-2222-2222-2222-222222222222` | Org B (`22222222-...`) | `Org_Admin` | Cross-tenant negative isolation test target |
+| **Eve** | `eeeeeee1-1111-1111-1111-111111111111` | Org B (`22222222-...`) | `End_Customer` | Cross-tenant customer isolation test target |
 
 For full cryptographic token specifications and permission mappings, refer to [docs/CONTRACTS.md](docs/CONTRACTS.md).
 
 ---
 
-## 📊 Relational Database Schema (10 Tables)
+## 📊 Relational Database Schema (11 Tables)
 
 The database schema is organized into 5 relational domains:
-1. **Multi-Tenancy & RBAC:** `organizations`, `roles`
+1. **Multi-Tenancy & RBAC:** `organizations`, `roles`, `permissions`, `role_permissions`
 2. **Identity & CRM:** `users`, `customers`
 3. **Support Operations:** `tickets`, `ticket_messages`, `ticket_notes`
 4. **Billing & Compliance:** `invoices`, `audit_logs`
-5. **AI Knowledge Base:** `knowledge_base_articles` (with `VECTOR(1536)`)
+5. **AI Knowledge Base:** `knowledge_base_articles` (with `VECTOR(384)`)
 
 View the visual schema in [docs/er_diagram.svg](docs/er_diagram.svg) or inspect the Mermaid source in [docs/er_diagram.md](docs/er_diagram.md).
 
 ---
 
-## 🧪 Testing
+## 🧪 Testing & Linting
 
-Execute the comprehensive test suite verifying tenant isolation, RBAC denial rules, and HITL refund checks:
+Execute linting and the full test suite verifying PostgreSQL RLS (`app_user`), RBAC matrix enforcement, OpenAPI sync, and HITL refund checks:
 
 ```bash
-pytest -v
+uv run ruff check app tests
+uv run pytest --cov=app tests/
 ```
 
 ---

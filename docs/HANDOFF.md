@@ -8,7 +8,7 @@
 **Database Host (Backend-Owned `public` Schema)**: `localhost:5432` (`support_ai_db`)  
 **Redis Host**: `localhost:6379`  
 
-> **Integration Rule (v3.1):** MCP (`cp-mcp_service`) and RAG (`cp-rag_service`) MUST integrate solely through the REST APIs below using `Authorization: Bearer <token>`. Do **not** connect directly to PostgreSQL `public` tables as `postgres:postgres`. Only LangGraph (`cp-agent_orchestrator`) connects directly to PostgreSQL — and strictly to its isolated `orchestrator` schema as `orchestrator_user`.
+> **Integration Rule (v3.1):** MCP (`cp-mcp_service`) and RAG (`cp-rag_service`) MUST integrate solely through the REST APIs below using `Authorization: Bearer <token>`. Do **not** connect directly to PostgreSQL `public` tables as `postgres:postgres`. Only LangGraph (`cp-agent_orchestrator`) connects directly to PostgreSQL — and strictly to its dedicated `orchestrator_db` (`orchestrator` schema) as `orchestrator_user`.
 
 ---
 
@@ -312,22 +312,23 @@ curl -X POST http://localhost:8000/api/v1/kb/search \
 
 ## 5. Shashank — LangGraph Orchestrator Integration Runbook
 
-### Dedicated Database Schema & User
+### Dedicated Database, Schema & User
+* **Database**: `orchestrator_db` (provisioned in `docker/init-db.sh`)
 * **User**: `orchestrator_user`
 * **Password**: `orchestrator_pass`
-* **Dedicated Schema**: `orchestrator`
-* **Permissions**: Full read/write on `orchestrator` schema; access to `public` business tables is revoked to prevent unlogged state mutations.
+* **Dedicated Schema**: `orchestrator` (`AUTHORIZATION orchestrator_user`)
+* **Permissions**: Full ownership of `orchestrator` schema inside `orchestrator_db`; access to `support_ai_db` `public` business tables is revoked to prevent unlogged state mutations.
 
 ### State Graph Checkpoint Persistence
 Point LangGraph checkpointers (e.g. `PostgresSaver`) to:
 ```text
-postgresql+asyncpg://orchestrator_user:orchestrator_pass@localhost:5432/support_ai_db
+postgresql+asyncpg://orchestrator_user:orchestrator_pass@localhost:5432/orchestrator_db
 ```
 Configure your checkpointer table within the `orchestrator` schema:
 ```python
 # Example checkpointer setup
 checkpointer = PostgresSaver.from_conn_string(
-    "postgresql://orchestrator_user:orchestrator_pass@localhost:5432/support_ai_db",
+    "postgresql://orchestrator_user:orchestrator_pass@localhost:5432/orchestrator_db",
     schema="orchestrator"
 )
 ```

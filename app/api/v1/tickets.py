@@ -93,7 +93,7 @@ async def create_ticket(
     if is_staff:
         if not payload.customer_id:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="Staff callers must specify 'customer_id'",
             )
         target_customer_id = payload.customer_id

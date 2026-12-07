@@ -8,6 +8,11 @@ import uuid
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import delete
+
+from app.core.database import async_session_factory, set_db_tenant_context
+from app.models.ticket import Ticket
+from tests.conftest import ORG_A_ID
 
 # Charlie's flagship ticket ID from seed.py
 CHARLIE_TICKET_ID = uuid.uuid5(uuid.NAMESPACE_DNS, "ticket-charlie-refund-issue")
@@ -68,12 +73,21 @@ async def test_customer_creates_ticket(client: AsyncClient, charlie_headers: dic
         "channel": "web",
         "product_name": "AI Assistant Copilot",
     }
-    response = await client.post("/tickets", json=payload, headers=charlie_headers)
-    assert response.status_code == 201
-    ticket = response.json()
-    assert ticket["title"] == payload["title"]
-    assert ticket["status"] == "open"
-    assert ticket["customer_id"] == "ccccccc2-2222-2222-2222-222222222222"
+    created_id: uuid.UUID | None = None
+    try:
+        response = await client.post("/tickets", json=payload, headers=charlie_headers)
+        assert response.status_code == 201
+        ticket = response.json()
+        created_id = uuid.UUID(ticket["id"])
+        assert ticket["title"] == payload["title"]
+        assert ticket["status"] == "open"
+        assert ticket["customer_id"] == "ccccccc2-2222-2222-2222-222222222222"
+    finally:
+        if created_id is not None:
+            async with async_session_factory() as db:
+                await set_db_tenant_context(db, ORG_A_ID)
+                await db.execute(delete(Ticket).where(Ticket.id == created_id, Ticket.org_id == ORG_A_ID))
+                await db.commit()
 
 
 @pytest.mark.asyncio
@@ -83,28 +97,37 @@ async def test_agent_updates_ticket_status_state_machine(
     bob_headers: dict[str, str],
 ) -> None:
     """Support agent transitions ticket status: open -> in_progress."""
-    # Create an isolated ticket in open status to prevent shared-state race conditions
-    create_resp = await client.post(
-        "/tickets",
-        json={
-            "title": "State machine transition test",
-            "description": "Verifying ticket status transition lifecycle",
-            "category": "Technical",
-            "priority": "low",
-        },
-        headers=charlie_headers,
-    )
-    assert create_resp.status_code == 201
-    ticket_id = create_resp.json()["id"]
+    created_id: uuid.UUID | None = None
+    try:
+        # Create an isolated ticket in open status to prevent shared-state race conditions
+        create_resp = await client.post(
+            "/tickets",
+            json={
+                "title": "State machine transition test",
+                "description": "Verifying ticket status transition lifecycle",
+                "category": "Technical",
+                "priority": "low",
+            },
+            headers=charlie_headers,
+        )
+        assert create_resp.status_code == 201
+        ticket_id = create_resp.json()["id"]
+        created_id = uuid.UUID(ticket_id)
 
-    response = await client.patch(
-        f"/tickets/{ticket_id}/status",
-        json={"status": "in_progress", "resolution": None},
-        headers=bob_headers,
-    )
-    assert response.status_code == 200
-    data = response.json()
-    assert data["status"] == "in_progress"
+        response = await client.patch(
+            f"/tickets/{ticket_id}/status",
+            json={"status": "in_progress", "resolution": None},
+            headers=bob_headers,
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "in_progress"
+    finally:
+        if created_id is not None:
+            async with async_session_factory() as db:
+                await set_db_tenant_context(db, ORG_A_ID)
+                await db.execute(delete(Ticket).where(Ticket.id == created_id, Ticket.org_id == ORG_A_ID))
+                await db.commit()
 
 
 @pytest.mark.asyncio

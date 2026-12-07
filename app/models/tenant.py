@@ -155,6 +155,7 @@ class Role(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         secondary="role_permissions",
         back_populates="roles",
         lazy="selectin",
+        viewonly=True,
         overlaps="role,role_permissions,permission",
     )
 

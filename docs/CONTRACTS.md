@@ -3,7 +3,7 @@
 **Stakeholders:** Pulkit Singla (MCP), Akshit Chandel (RAG), Shashank Pathania (LangGraph)
 
 > **v3.1 Architecture Rule (Zero Direct DB SQL for Business Tables):**  
-> `agentic-backend` is the sole owner of the PostgreSQL `public` schema and connects as non-superuser `app_user` with `FORCE ROW LEVEL SECURITY` enabled. Both **MCP (`cp-mcp_service`)** and **RAG (`cp-rag_service`)** MUST integrate exclusively via authenticated REST calls (`Authorization: Bearer <token>`) and NEVER connect directly to `public` tables as `postgres:postgres`. **LangGraph (`cp-agent_orchestrator`)** accesses only its dedicated `orchestrator` schema via `orchestrator_user` for state checkpoints.
+> `agentic-backend` is the sole owner of the PostgreSQL `support_ai_db` (`public` schema) and connects as non-superuser `app_user` with `FORCE ROW LEVEL SECURITY` enabled. Both **MCP (`cp-mcp_service`)** and **RAG (`cp-rag_service`)** MUST integrate exclusively via authenticated REST calls (`Authorization: Bearer <token>`) and NEVER connect directly to `public` tables as `postgres:postgres`. **LangGraph (`cp-agent_orchestrator`)** accesses only its dedicated `orchestrator_db` (`orchestrator` schema) via `orchestrator_user` for state checkpoints.
 
 ---
 
