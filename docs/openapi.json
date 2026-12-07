@@ -644,7 +644,7 @@
           "Invoices & Billing"
         ],
         "summary": "List Invoices",
-        "description": "List invoices for the caller's organization.\nStaff members see all org invoices; customers see only their own.",
+        "description": "List invoices for the caller's organization (staff sees org; customers see own).",
         "operationId": "list_invoices_api_v1_invoices_get",
         "security": [
           {
@@ -729,7 +729,7 @@
           "Invoices & Billing"
         ],
         "summary": "Get Invoice Details",
-        "description": "Retrieve full details for a single invoice.\nEnforces multi-tenant ownership and customer profile boundary.",
+        "description": "Retrieve full details for a single invoice within tenant and ownership boundaries.",
         "operationId": "get_invoice_details_api_v1_invoices__invoice_id__get",
         "security": [
           {
@@ -778,7 +778,7 @@
           "Invoices & Billing"
         ],
         "summary": "Approve Refund",
-        "description": "HITL Pre-Approval: Issue a signed, single-use HMAC approval token\nfor refund amounts exceeding $100.00. Valid for 15 minutes.",
+        "description": "HITL Pre-Approval: Issue a signed, single-use 15-minute HMAC token for refunds > $100.",
         "operationId": "approve_refund_api_v1_invoices__invoice_id__approve_refund_post",
         "security": [
           {
@@ -837,7 +837,7 @@
           "Invoices & Billing"
         ],
         "summary": "Issue Refund",
-        "description": "Execute refund with strict defense-in-depth:\n1. Idempotency Check FIRST (cached replay returned if already executed).\n2. Permission: Caller must possess 'refund.issue'.\n3. HITL Check: If amount > 100.00, verify approval_token signature, expiry, and single-use.\n4. Balance Check: amount <= remaining unrefunded balance.\n5. Atomic Transaction: update invoice, mark approval consumed, log audit event.",
+        "description": "Execute refund with idempotency replay, balance check, HITL HMAC verification, and audit log.",
         "operationId": "issue_refund_api_v1_invoices__invoice_id__refund_post",
         "security": [
           {
@@ -1465,7 +1465,7 @@
           "Knowledge Base"
         ],
         "summary": "List Kb Articles",
-        "description": "List Knowledge Base article chunks within the caller's organization,\nstrictly filtered to the caller's authorized_kb_tiers.",
+        "description": "List Knowledge Base article chunks scoped to caller's org and authorized_kb_tiers.",
         "operationId": "list_kb_articles_api_v1_kb_get",
         "security": [
           {
@@ -1589,7 +1589,7 @@
           "Knowledge Base"
         ],
         "summary": "Create Kb Article",
-        "description": "Ingest a new Knowledge Base article chunk into the caller's organization.\nGuarded by administrative privileges ('role.manage' or '*').",
+        "description": "Ingest a single Knowledge Base article chunk into the caller's organization.",
         "operationId": "create_kb_article_api_v1_kb_post",
         "security": [
           {
@@ -1636,7 +1636,7 @@
           "Knowledge Base"
         ],
         "summary": "Search Kb Articles",
-        "description": "Semantic pgvector search (or keyword fallback) matching CONTRACTS.md Section 5 (retrieve_kb).\nEnforces WHERE org_id = caller.org_id AND access_level IN authorized_kb_tiers.\nSupports optional min_similarity filtering and tenant/tier-safe sibling_window expansion.",
+        "description": "Semantic pgvector search (or keyword fallback) with optional min_similarity & sibling expansion.",
         "operationId": "search_kb_articles_api_v1_kb_search_post",
         "requestBody": {
           "content": {
@@ -1677,13 +1677,60 @@
         ]
       }
     },
+    "/api/v1/kb/batch": {
+      "post": {
+        "tags": [
+          "Knowledge Base"
+        ],
+        "summary": "Create Kb Articles Batch",
+        "description": "Atomically ingest multiple chunks of a Knowledge Base document in one transaction.",
+        "operationId": "create_kb_articles_batch_api_v1_kb_batch_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KnowledgeBaseBatchCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KnowledgeBaseBatchResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/kb/{article_id}": {
       "get": {
         "tags": [
           "Knowledge Base"
         ],
         "summary": "Get Kb Article",
-        "description": "Retrieve a single Knowledge Base article chunk.\nReturns 404 for cross-tenant lookups and 403 if the article tier exceeds caller permissions.",
+        "description": "Retrieve a single Knowledge Base chunk, enforcing tenant and tier boundaries.",
         "operationId": "get_kb_article_api_v1_kb__article_id__get",
         "security": [
           {
@@ -1730,7 +1777,7 @@
           "Knowledge Base"
         ],
         "summary": "Update Kb Article",
-        "description": "Update title, content, visibility tier, or vector embedding of a Knowledge Base chunk.\nGuarded by administrative privileges ('role.manage' or '*').",
+        "description": "Update title, content, visibility tier, or vector embedding of a Knowledge Base chunk.",
         "operationId": "update_kb_article_api_v1_kb__article_id__patch",
         "security": [
           {
@@ -1787,7 +1834,7 @@
           "Knowledge Base"
         ],
         "summary": "Delete Kb Article",
-        "description": "Delete a single Knowledge Base article chunk within the caller's organization.\nGuarded by administrative privileges ('role.manage' or '*').",
+        "description": "Delete a single Knowledge Base article chunk within the caller's organization.",
         "operationId": "delete_kb_article_api_v1_kb__article_id__delete",
         "security": [
           {
@@ -1838,7 +1885,7 @@
           "Knowledge Base"
         ],
         "summary": "Delete Kb Document",
-        "description": "Delete all chunks belonging to a source Knowledge Base document within the caller's org.\nGuarded by administrative privileges ('role.manage' or '*').",
+        "description": "Delete all chunks belonging to a source Knowledge Base document within the caller's org.",
         "operationId": "delete_kb_document_api_v1_kb_documents__document_id__delete",
         "security": [
           {
@@ -3041,6 +3088,67 @@
         "type": "object",
         "title": "KnowledgeBaseArticleUpdate",
         "description": "Payload for updating an existing Knowledge Base chunk."
+      },
+      "KnowledgeBaseBatchCreate": {
+        "properties": {
+          "document_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Document Id",
+            "description": "Shared parent document UUID for chunks omitting document_id (auto-generated if omitted)"
+          },
+          "chunks": {
+            "items": {
+              "$ref": "#/components/schemas/KnowledgeBaseArticleCreate"
+            },
+            "type": "array",
+            "maxItems": 100,
+            "minItems": 1,
+            "title": "Chunks",
+            "description": "Ordered list of article chunks to ingest atomically (1 to 100 per request)"
+          }
+        },
+        "type": "object",
+        "required": [
+          "chunks"
+        ],
+        "title": "KnowledgeBaseBatchCreate",
+        "description": "Payload for atomically ingesting multiple chunks of a Knowledge Base document."
+      },
+      "KnowledgeBaseBatchResponse": {
+        "properties": {
+          "document_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Document Id"
+          },
+          "chunks_created": {
+            "type": "integer",
+            "title": "Chunks Created"
+          },
+          "articles": {
+            "items": {
+              "$ref": "#/components/schemas/KnowledgeBaseArticleResponse"
+            },
+            "type": "array",
+            "title": "Articles"
+          }
+        },
+        "type": "object",
+        "required": [
+          "document_id",
+          "chunks_created",
+          "articles"
+        ],
+        "title": "KnowledgeBaseBatchResponse",
+        "description": "Result of atomic multi-chunk Knowledge Base ingestion."
       },
       "KnowledgeBaseSearchRequest": {
         "properties": {
