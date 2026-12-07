@@ -56,7 +56,7 @@ def create_app() -> FastAPI:
     application = FastAPI(
         title="Agentic Support Backend",
         description="Multi-Tenant B2B Customer Support AI Backend & Database Service",
-        version="0.1.0",
+        version="3.1.0",
         lifespan=lifespan,
     )
 
@@ -124,7 +124,7 @@ def create_app() -> FastAPI:
     api_v1 = APIRouter(prefix="/api/v1")
     for r in routers:
         api_v1.include_router(r)
-        application.include_router(r)
+        application.include_router(r, include_in_schema=False)
     application.include_router(api_v1)
     return application
 

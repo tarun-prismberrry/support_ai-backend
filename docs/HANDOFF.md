@@ -2,8 +2,9 @@
 
 **Service**: Multi-Tenant B2B Customer Support AI — Backend & Database  
 **Author**: Tarun Saini (Backend & Database)  
-**Status**: Production Ready & Fully Tested (53/53 Integration & RLS Tests Passing, Runtime `app_user` RLS Enforced)  
+**Status**: Production Ready & Fully Tested (61/61 Integration, RBAC & RLS Tests Passing, Runtime `app_user` RLS Enforced)  
 **Base URL**: `http://localhost:8000/api/v1`  
+**Swagger / OpenAPI**: `http://localhost:8000/docs` | `http://localhost:8000/redoc` | `http://localhost:8000/openapi.json` (static export: `docs/openapi.json`)  
 **Database Host (Backend-Owned `public` Schema)**: `localhost:5432` (`support_ai_db`)  
 **Redis Host**: `localhost:6379`  
 
@@ -34,9 +35,12 @@ docker compose up --build -d
 ```
 The backend automatically waits for Postgres & Redis healthchecks, applies Alembic migrations via `docker/entrypoint.sh`, and starts Uvicorn.
 
-### Health Probes (CONTRACTS.md §3.C)
+### Health Probes & OpenAPI Docs (CONTRACTS.md §3.C)
 * **Liveness Probe**: `GET http://localhost:8000/health/live` -> `{"status": "alive"}`
 * **Readiness Probe**: `GET http://localhost:8000/health/ready` -> `{"status": "ready"}` (verifies DB & Redis sockets)
+* **Swagger UI**: `GET http://localhost:8000/docs` (interactive API explorer for `/api/v1/*`)
+* **ReDoc**: `GET http://localhost:8000/redoc`
+* **OpenAPI 3.1 JSON**: `GET http://localhost:8000/openapi.json` (versioned static spec in `docs/openapi.json`)
 
 ---
 
@@ -370,3 +374,12 @@ All endpoints strictly adhere to this JSON format on failures:
 | `422 Unprocessable` | `VALIDATION_ERROR` | Request schema validation failed |
 | `500 Server Error` | `INTERNAL_ERROR` | Unhandled backend exception |
 | `503 Unavailable` | `SERVICE_UNAVAILABLE` | Database or Redis readiness probe failed |
+
+---
+
+## 7. Admin User Management & Audit Log Inspection (`role.manage`)
+
+* **List Users**: `GET /api/v1/users?query=&is_active=&role_id=&limit=20&offset=0`
+* **Create User**: `POST /api/v1/users` (`email`, `full_name`, `password`, `role_id`, optional `customer_id`, `is_active`)
+* **Get / Update User**: `GET /api/v1/users/{user_id}` and `PATCH /api/v1/users/{user_id}` (`full_name`, `role_id`, `is_active` — immediately invalidates `cache:user:{user_id}` in Redis and logs `user.update`)
+* **Inspect Audit Logs**: `GET /api/v1/audit-logs?action=&resource_type=&resource_id=&actor_id=&limit=20&offset=0` and `GET /api/v1/audit-logs/{audit_id}` (covers `refund.*`, `user.*`, `role.*`, `kb.*` mutations)
