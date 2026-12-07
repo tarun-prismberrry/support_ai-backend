@@ -10,7 +10,10 @@ import uuid
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import delete
 
+from app.core.database import async_session_factory, set_db_tenant_context
+from app.models.audit import AuditLog
 from app.scripts.seed import generate_mock_vector
 from tests.conftest import ORG_A_ID, ORG_B_ID
 
@@ -388,3 +391,102 @@ async def test_kb_search_sibling_window_preserves_order_and_rbac(
         ]
     finally:
         await client.delete(f"/kb/documents/{doc_id}", headers=alice_headers)
+
+
+@pytest.mark.asyncio
+async def test_kb_batch_ingest_atomic_rbac_and_audit(
+    client: AsyncClient,
+    alice_headers: dict[str, str],
+    bob_headers: dict[str, str],
+    charlie_headers: dict[str, str],
+) -> None:
+    """
+    Admin can atomically ingest multi-chunk documents via POST /kb/batch,
+    emitting a kb.batch_create audit log while enforcing RBAC & chunk uniqueness.
+    """
+    doc_id = uuid.uuid4()
+    valid_payload = {
+        "document_id": str(doc_id),
+        "chunks": [
+            {
+                "chunk_index": 0,
+                "title": "Batch Ingest Guide",
+                "content": "Chunk 0: Introduction to batch RAG ingestion.",
+                "access_level": "public",
+                "embedding": generate_mock_vector(8100),
+            },
+            {
+                "chunk_index": 1,
+                "title": "Batch Ingest Guide",
+                "content": "Chunk 1: Vector normalization with all-MiniLM-L6-v2.",
+                "access_level": "public",
+                "embedding": generate_mock_vector(8101),
+            },
+            {
+                "chunk_index": 2,
+                "title": "Batch Ingest Guide",
+                "content": "Chunk 2: Internal escalation playbook.",
+                "access_level": "internal_staff",
+                "embedding": generate_mock_vector(8102),
+            },
+        ],
+    }
+
+    # 1. Non-admin callers blocked (403 FORBIDDEN)
+    assert (await client.post("/kb/batch", json=valid_payload, headers=charlie_headers)).status_code == 403
+    assert (await client.post("/kb/batch", json=valid_payload, headers=bob_headers)).status_code == 403
+
+    # 2. Empty chunks or duplicate chunk_index within batch rejected (422)
+    assert (await client.post("/kb/batch", json={"chunks": []}, headers=alice_headers)).status_code == 422
+    dup_payload = {
+        "document_id": str(doc_id),
+        "chunks": [valid_payload["chunks"][0], valid_payload["chunks"][0]],
+    }
+    assert (await client.post("/kb/batch", json=dup_payload, headers=alice_headers)).status_code == 422
+
+    try:
+        # 3. Admin batch ingestion succeeds (201 Created)
+        resp = await client.post("/kb/batch", json=valid_payload, headers=alice_headers)
+        assert resp.status_code == 201
+        data = resp.json()
+        assert data["document_id"] == str(doc_id)
+        assert data["chunks_created"] == 3
+        assert len(data["articles"]) == 3
+        assert all(a["document_id"] == str(doc_id) and a["has_embedding"] is True for a in data["articles"])
+
+        # 4. Newly ingested chunks are immediately searchable with sibling_window
+        search_resp = await client.post(
+            "/kb/search",
+            json={
+                "query_embedding": generate_mock_vector(8101),
+                "limit": 1,
+                "min_similarity": 0.95,
+                "sibling_window": 1,
+            },
+            headers=bob_headers,
+        )
+        assert search_resp.status_code == 200
+        hits = search_resp.json()["results"]
+        assert [(h["chunk_index"], h["is_sibling"]) for h in hits] == [(0, True), (1, False), (2, True)]
+
+        # 5. Audit log recorded kb.batch_create
+        audit_resp = await client.get(
+            "/audit-logs",
+            params={"action": "kb.batch_create", "resource_id": str(doc_id)},
+            headers=alice_headers,
+        )
+        assert audit_resp.status_code == 200
+        logs = audit_resp.json()
+        assert len(logs) == 1
+        assert logs[0]["details"]["chunks_created"] == 3
+    finally:
+        await client.delete(f"/kb/documents/{doc_id}", headers=alice_headers)
+        async with async_session_factory() as db:
+            await set_db_tenant_context(db, ORG_A_ID)
+            await db.execute(
+                delete(AuditLog).where(
+                    AuditLog.org_id == ORG_A_ID,
+                    AuditLog.resource_id == doc_id,
+                )
+            )
+            await db.commit()

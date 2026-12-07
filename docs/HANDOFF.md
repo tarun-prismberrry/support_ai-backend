@@ -275,21 +275,26 @@ curl -X PATCH http://localhost:8000/api/v1/tickets/c1111111-1111-1111-1111-11111
 * **Model**: `sentence-transformers/all-MiniLM-L6-v2` (**384-dim**, unit-normalized vectors, exact cosine `<=>` distance).
 * **Reranking**: Any optional cross-encoder reranking runs in-process inside `cp-rag_service` (feature-toggled) on the candidates returned by `POST /api/v1/kb/search`.
 
-### Ingestion (`POST /api/v1/kb`)
-Requires admin token (`role.manage` or `*`):
+### Ingestion (`POST /api/v1/kb` & `POST /api/v1/kb/batch`)
+Requires admin token (`role.manage` or `*`). Use `/api/v1/kb/batch` to atomically ingest up to 100 chunks for a document in a single call:
 ```bash
-curl -X POST http://localhost:8000/api/v1/kb \
+curl -X POST http://localhost:8000/api/v1/kb/batch \
   -H "Authorization: Bearer <alice_token>" \
   -H "Content-Type: application/json" \
   -d '{
     "document_id": "11111111-2222-3333-4444-555555555555",
-    "chunk_index": 0,
-    "title": "Refund Policy SOP",
-    "content": "Refunds above $100 require supervisor approval...",
-    "access_level": "internal_staff",
-    "embedding": [0.012, -0.044]
+    "chunks": [
+      {
+        "chunk_index": 0,
+        "title": "Refund Policy SOP",
+        "content": "Refunds above $100 require supervisor approval...",
+        "access_level": "internal_staff",
+        "embedding": [0.012, -0.044]
+      }
+    ]
   }'
 ```
+Single-chunk ingestion remains available at `POST /api/v1/kb`.
 
 ### Semantic Retrieval (`POST /api/v1/kb/search`)
 Embed the user query string into a 384-dim unit vector and delegate retrieval to the backend (PostgreSQL RLS + `authorized_kb_tiers` are enforced automatically):

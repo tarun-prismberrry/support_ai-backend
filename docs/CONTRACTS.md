@@ -154,7 +154,7 @@ CREATE TABLE role_permissions (
 **Owned Table:** `knowledge_base_articles` (managed solely by `agentic-backend` with `FORCE ROW LEVEL SECURITY` via `app_user`).
 - **Vector Specification:** `sentence-transformers/all-MiniLM-L6-v2`, **384** dimensions, unit-normalized vectors, exact cosine distance (`<=>`) for MVP corpus (`HNSW`/`IVFFlat` and `tsvector` FTS deferred until evaluation corpus scales).
 - **Transport Rule (REST-Only Delegation):** `cp-rag_service` MUST NOT open direct SQL connections (`postgres:postgres`) to `knowledge_base_articles`. All ingestion and retrieval pass through `agentic-backend` with `Authorization: Bearer <token>`:
-  - **Ingestion:** `POST /api/v1/kb` (requires `role.manage` or `*`).
+  - **Ingestion:** `POST /api/v1/kb` (single chunk) or `POST /api/v1/kb/batch` (atomic 1–100 chunks per call; requires `role.manage` or `*`).
   - **Retrieval (`retrieve_kb`):** RAG embeds the user query string into a 384-dim vector and calls `POST /api/v1/kb/search`.
   - **Optional Reranking:** Any neural cross-encoder reranking runs in-process inside `cp-rag_service` (behind a config toggle) over the candidate chunks returned by `POST /api/v1/kb/search`.
 

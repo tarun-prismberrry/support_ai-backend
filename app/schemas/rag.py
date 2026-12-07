@@ -54,6 +54,40 @@ class KnowledgeBaseArticleCreate(BaseModel):
         return _validate_vector_embedding(v)
 
 
+class KnowledgeBaseBatchCreate(BaseModel):
+    """Payload for atomically ingesting multiple chunks of a Knowledge Base document."""
+
+    document_id: Optional[uuid.UUID] = Field(
+        None,
+        description="Shared parent document UUID for chunks omitting document_id (auto-generated if omitted)",
+    )
+    chunks: list[KnowledgeBaseArticleCreate] = Field(
+        ...,
+        min_length=1,
+        max_length=100,
+        description="Ordered list of article chunks to ingest atomically (1 to 100 per request)",
+    )
+
+    @model_validator(mode="after")
+    def validate_unique_chunk_indices(self) -> KnowledgeBaseBatchCreate:
+        fallback_doc_id = self.document_id or uuid.UUID(int=0)
+        seen: set[tuple[uuid.UUID, int]] = set()
+        for chunk in self.chunks:
+            key = (chunk.document_id or fallback_doc_id, chunk.chunk_index)
+            if key in seen:
+                raise ValueError(f"Duplicate chunk_index {chunk.chunk_index} for document in batch")
+            seen.add(key)
+        return self
+
+
+class KnowledgeBaseBatchResponse(BaseModel):
+    """Result of atomic multi-chunk Knowledge Base ingestion."""
+
+    document_id: uuid.UUID
+    chunks_created: int
+    articles: list[KnowledgeBaseArticleResponse]
+
+
 class KnowledgeBaseArticleUpdate(BaseModel):
     """Payload for updating an existing Knowledge Base chunk."""
 
