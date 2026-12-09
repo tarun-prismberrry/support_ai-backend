@@ -12,6 +12,7 @@ from app.schemas.billing import (
     RefundRequest,
     RefundResponse,
 )
+from app.schemas.chat import ChatAcceptedResponse, ChatRequest
 from app.schemas.customer import (
     CustomerCreate,
     CustomerResponse,
@@ -80,4 +81,6 @@ __all__ = [
     "TicketMessageResponse",
     "TicketNoteCreate",
     "TicketNoteResponse",
+    "ChatRequest",
+    "ChatAcceptedResponse",
 ]

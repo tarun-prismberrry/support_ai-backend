@@ -3,7 +3,7 @@
   "info": {
     "title": "Agentic Support Backend",
     "description": "Multi-Tenant B2B Customer Support AI Backend & Database Service",
-    "version": "3.1.0"
+    "version": "4.1.0"
   },
   "paths": {
     "/api/v1/health/live": {
@@ -125,6 +125,130 @@
             "HTTPBearer": []
           }
         ]
+      }
+    },
+    "/api/v1/chat": {
+      "post": {
+        "tags": [
+          "Async Chat Gateway"
+        ],
+        "summary": "Enqueue Chat",
+        "description": "Validate JWT and optional ticket ownership, push a context-enriched job\n(with zero raw JWTs) to `stream:chat_jobs`, and return SSE stream metadata.",
+        "operationId": "enqueue_chat_api_v1_chat_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatAcceptedResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/chat/{job_id}/stream": {
+      "get": {
+        "tags": [
+          "Async Chat Gateway"
+        ],
+        "summary": "Stream Chat Job",
+        "description": "Replay missed events from `chat:history:{job_id}` and stream live events from\n`chat:events:{job_id}` (`status`, `token`, `tool_call`, `hitl_required`, `done`, `error`).",
+        "operationId": "stream_chat_job_api_v1_chat__job_id__stream_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Job Id"
+            }
+          },
+          {
+            "name": "last_seq",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Replay events strictly after this sequence ID",
+              "default": 0,
+              "title": "Last Seq"
+            },
+            "description": "Replay events strictly after this sequence ID"
+          },
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Last-Event-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Server-Sent Events stream of orchestrator events",
+            "content": {
+              "application/json": {
+                "schema": {}
+              },
+              "text/event-stream": {}
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/tickets": {
@@ -2519,6 +2643,72 @@
         ],
         "title": "AuditLogResponse",
         "description": "Serialized immutable audit log entry."
+      },
+      "ChatAcceptedResponse": {
+        "properties": {
+          "job_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Job Id"
+          },
+          "thread_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Thread Id"
+          },
+          "stream_url": {
+            "type": "string",
+            "title": "Stream Url"
+          }
+        },
+        "type": "object",
+        "required": [
+          "job_id",
+          "thread_id",
+          "stream_url"
+        ],
+        "title": "ChatAcceptedResponse",
+        "description": "202 Accepted response returning job tracking IDs and SSE stream endpoint."
+      },
+      "ChatRequest": {
+        "properties": {
+          "thread_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thread Id"
+          },
+          "ticket_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ticket Id"
+          },
+          "message": {
+            "type": "string",
+            "maxLength": 10000,
+            "minLength": 1,
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "message"
+        ],
+        "title": "ChatRequest",
+        "description": "Payload to enqueue an asynchronous AI orchestrator chat turn."
       },
       "CustomerCreate": {
         "properties": {

@@ -17,6 +17,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api.v1.audit_logs import router as audit_logs_router
 from app.api.v1.auth import router as auth_router
+from app.api.v1.chat import router as chat_router
 from app.api.v1.customers import router as customers_router
 from app.api.v1.health import router as health_router
 from app.api.v1.invoices import router as invoices_router
@@ -56,7 +57,7 @@ def create_app() -> FastAPI:
     application = FastAPI(
         title="Agentic Support Backend",
         description="Multi-Tenant B2B Customer Support AI Backend & Database Service",
-        version="3.1.0",
+        version="4.1.0",
         lifespan=lifespan,
     )
 
@@ -112,6 +113,7 @@ def create_app() -> FastAPI:
     routers = (
         health_router,
         auth_router,
+        chat_router,
         tickets_router,
         notes_router,
         invoices_router,

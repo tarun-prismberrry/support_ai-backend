@@ -1,0 +1,106 @@
+"""
+Async Chat Gateway API Routes.
+Enqueues chat turns onto Redis Streams and streams orchestrator replies via SSE.
+"""
+
+from __future__ import annotations
+
+import uuid
+from typing import Optional
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from fastapi.responses import StreamingResponse
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.database import get_db
+from app.core.dependencies import UserContext, get_current_user
+from app.schemas.chat import ChatAcceptedResponse, ChatRequest
+from app.services import chat_service
+
+router = APIRouter(prefix="/chat", tags=["Async Chat Gateway"])
+
+
+def _resolve_last_seq(last_seq: int, last_event_id: Optional[str]) -> int:
+    """Resolve effective SSE replay cursor from query param and Last-Event-ID header."""
+    if last_event_id:
+        try:
+            parsed = int(last_event_id.strip())
+            if parsed >= 0:
+                return max(last_seq, parsed)
+        except ValueError:
+            pass
+    return last_seq
+
+
+@router.post(
+    "",
+    response_model=ChatAcceptedResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def enqueue_chat(
+    payload: ChatRequest,
+    current_user: UserContext = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ChatAcceptedResponse:
+    """
+    Validate JWT and optional ticket ownership, push a context-enriched job
+    (with zero raw JWTs) to `stream:chat_jobs`, and return SSE stream metadata.
+    """
+    try:
+        return await chat_service.enqueue_chat_job(
+            db,
+            current_user=current_user,
+            payload=payload,
+        )
+    except chat_service.ChatNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except chat_service.ChatServiceUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
+
+@router.get(
+    "/{job_id}/stream",
+    status_code=status.HTTP_200_OK,
+    responses={
+        200: {
+            "description": "Server-Sent Events stream of orchestrator events",
+            "content": {"text/event-stream": {}},
+        }
+    },
+)
+async def stream_chat_job(
+    job_id: uuid.UUID,
+    last_seq: int = Query(0, ge=0, description="Replay events strictly after this sequence ID"),
+    last_event_id: Optional[str] = Header(default=None, alias="Last-Event-ID"),
+    current_user: UserContext = Depends(get_current_user),
+) -> StreamingResponse:
+    """
+    Replay missed events from `chat:history:{job_id}` and stream live events from
+    `chat:events:{job_id}` (`status`, `token`, `tool_call`, `hitl_required`, `done`, `error`).
+    """
+    try:
+        await chat_service.verify_chat_job_access(
+            job_id=job_id,
+            current_user=current_user,
+        )
+    except chat_service.ChatNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except chat_service.ChatServiceUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
+    effective_last_seq = _resolve_last_seq(last_seq, last_event_id)
+    return StreamingResponse(
+        chat_service.stream_chat_events(job_id=job_id, last_seq=effective_last_seq),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )

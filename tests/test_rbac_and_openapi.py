@@ -42,7 +42,7 @@ async def test_swagger_and_openapi_published_without_duplicates(client: AsyncCli
     assert schema_resp.status_code == 200
     live_schema = schema_resp.json()
 
-    assert live_schema["info"]["version"] == "3.1.0"
+    assert live_schema["info"]["version"] == "4.1.0"
     paths = list(live_schema["paths"].keys())
     assert len(paths) > 0
     assert all(path.startswith("/api/v1/") for path in paths)

@@ -1,0 +1,249 @@
+"""
+Integration Tests for the Async Chat Gateway (Redis Streams + Pub/Sub SSE).
+Covers CONTRACTS.md v4.1 Section 5: zero raw JWTs in Redis, context propagation,
+ticket ownership validation, SSE sequence replay (`chat:history:{job_id}` +
+`Last-Event-ID`), deduplication, terminal cache fallback, and cross-tenant isolation.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import uuid
+
+import pytest
+from httpx import AsyncClient
+
+from app.core.redis import get_redis_client
+from app.services.chat_service import (
+    CHAT_EVENT_CHANNEL_PREFIX,
+    CHAT_HISTORY_KEY_PREFIX,
+    CHAT_JOBS_STREAM,
+    CHAT_RESULT_KEY_PREFIX,
+)
+from tests.conftest import (
+    BOB_USER_ID,
+    CHARLIE_CUSTOMER_ID,
+    CHARLIE_USER_ID,
+    ORG_A_ID,
+)
+
+CHARLIE_TICKET_ID = uuid.uuid5(uuid.NAMESPACE_DNS, "ticket-charlie-refund-issue")
+DAVE_TICKET_ID = uuid.UUID("ddddddd3-3333-3333-3333-333333333333")
+
+
+@pytest.mark.asyncio
+async def test_enqueue_chat_pushes_context_without_raw_jwt(
+    client: AsyncClient,
+    charlie_headers: dict[str, str],
+) -> None:
+    """POST /api/v1/chat enqueues a CONTRACTS.md v4.1 payload with ZERO raw JWTs."""
+    redis_client = get_redis_client()
+    await redis_client.delete(CHAT_JOBS_STREAM)
+
+    resp = await client.post(
+        "/api/v1/chat",
+        headers=charlie_headers,
+        json={
+            "ticket_id": str(CHARLIE_TICKET_ID),
+            "message": "Where is my refund for invoice #104?",
+        },
+    )
+    assert resp.status_code == 202
+    body = resp.json()
+    job_id = uuid.UUID(body["job_id"])
+    thread_id = uuid.UUID(body["thread_id"])
+    assert body["stream_url"] == f"/api/v1/chat/{job_id}/stream"
+
+    entries = await redis_client.xrange(CHAT_JOBS_STREAM, count=10)
+    assert len(entries) == 1
+    _entry_id, fields = entries[0]
+    raw_payload = fields[b"payload"] if b"payload" in fields else fields["payload"]
+    payload = json.loads(raw_payload.decode("utf-8") if isinstance(raw_payload, bytes) else raw_payload)
+
+    assert "jwt_token" not in payload
+    assert payload["job_id"] == str(job_id)
+    assert payload["thread_id"] == str(thread_id)
+    assert payload["ticket_id"] == str(CHARLIE_TICKET_ID)
+    assert payload["message"] == "Where is my refund for invoice #104?"
+    assert payload["context"]["user_id"] == str(CHARLIE_USER_ID)
+    assert payload["context"]["org_id"] == str(ORG_A_ID)
+    assert payload["context"]["customer_id"] == str(CHARLIE_CUSTOMER_ID)
+    assert payload["context"]["role"] == "End_Customer"
+    assert "ticket.write:own" in payload["context"]["permissions"]
+    assert payload["context"]["authorized_kb_tiers"] == ["public"]
+
+
+@pytest.mark.asyncio
+async def test_enqueue_chat_rejects_blank_message_and_cross_tenant_ticket(
+    client: AsyncClient,
+    charlie_headers: dict[str, str],
+) -> None:
+    """Blank messages return 422 VALIDATION_ERROR; cross-tenant ticket_id returns 404 NOT_FOUND."""
+    blank_resp = await client.post(
+        "/api/v1/chat",
+        headers=charlie_headers,
+        json={"message": "   "},
+    )
+    assert blank_resp.status_code == 422
+    assert blank_resp.json()["error"]["code"] == "VALIDATION_ERROR"
+
+    cross_tenant_resp = await client.post(
+        "/api/v1/chat",
+        headers=charlie_headers,
+        json={
+            "ticket_id": str(DAVE_TICKET_ID),
+            "message": "Read Org B ticket",
+        },
+    )
+    assert cross_tenant_resp.status_code == 404
+    assert cross_tenant_resp.json()["error"]["code"] == "NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_events_over_redis_pubsub_and_enforce_owner(
+    client: AsyncClient,
+    charlie_headers: dict[str, str],
+    bob_headers: dict[str, str],
+    dave_headers: dict[str, str],
+) -> None:
+    """SSE stream enforces caller/tenant isolation and relays sequenced Pub/Sub events."""
+    enqueue_resp = await client.post(
+        "/api/v1/chat",
+        headers=charlie_headers,
+        json={"message": "Check my refund status"},
+    )
+    assert enqueue_resp.status_code == 202
+    job_id = enqueue_resp.json()["job_id"]
+    stream_url = enqueue_resp.json()["stream_url"]
+
+    bob_stream = await client.get(stream_url, headers=bob_headers)
+    assert bob_stream.status_code == 404
+    dave_stream = await client.get(stream_url, headers=dave_headers)
+    assert dave_stream.status_code == 404
+
+    redis_client = get_redis_client()
+    channel = f"{CHAT_EVENT_CHANNEL_PREFIX}{job_id}"
+
+    async def publish_worker_events() -> None:
+        for _ in range(40):
+            subs = await redis_client.pubsub_numsub(channel)
+            if subs and subs[0][1] >= 1:
+                break
+            await asyncio.sleep(0.05)
+
+        await redis_client.publish(
+            channel,
+            json.dumps({"seq": 1, "type": "status", "data": {"step": "retrieving_kb"}}),
+        )
+        await redis_client.publish(
+            channel,
+            json.dumps({"seq": 2, "type": "token", "data": {"text": "Refund approved."}}),
+        )
+        await redis_client.publish(
+            channel,
+            json.dumps({"seq": 3, "type": "done", "data": {"reply": "Refund approved."}}),
+        )
+
+    publisher = asyncio.create_task(publish_worker_events())
+    try:
+        async with client.stream("GET", stream_url, headers=charlie_headers) as resp:
+            assert resp.status_code == 200
+            assert resp.headers["content-type"].startswith("text/event-stream")
+            raw_stream = (await resp.aread()).decode("utf-8")
+    finally:
+        await publisher
+
+    assert "id: 1\nevent: status\n" in raw_stream
+    assert '"step": "retrieving_kb"' in raw_stream
+    assert "id: 2\nevent: token\n" in raw_stream
+    assert '"text": "Refund approved."' in raw_stream
+    assert "id: 3\nevent: done\n" in raw_stream
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_replays_missed_history_and_deduplicates_pubsub(
+    client: AsyncClient,
+    charlie_headers: dict[str, str],
+) -> None:
+    """Reconnecting with Last-Event-ID replays seq > last_seq and deduplicates live Pub/Sub."""
+    enqueue_resp = await client.post(
+        "/api/v1/chat",
+        headers=charlie_headers,
+        json={"message": "Reconnect during HITL pause"},
+    )
+    assert enqueue_resp.status_code == 202
+    job_id = enqueue_resp.json()["job_id"]
+    stream_url = enqueue_resp.json()["stream_url"]
+
+    redis_client = get_redis_client()
+    history_key = f"{CHAT_HISTORY_KEY_PREFIX}{job_id}"
+    channel = f"{CHAT_EVENT_CHANNEL_PREFIX}{job_id}"
+
+    # Pre-existing events emitted before client reconnected with Last-Event-ID: 1
+    await redis_client.rpush(
+        history_key,
+        json.dumps({"seq": 1, "type": "status", "data": {"step": "retrieving_kb"}}),
+        json.dumps({"seq": 2, "type": "hitl_required", "data": {"amount": "250.00"}}),
+    )
+
+    async def publish_resumed_events() -> None:
+        for _ in range(40):
+            subs = await redis_client.pubsub_numsub(channel)
+            if subs and subs[0][1] >= 1:
+                break
+            await asyncio.sleep(0.05)
+
+        # Duplicate seq 2 should be suppressed; seq 3 should be streamed
+        await redis_client.publish(
+            channel,
+            json.dumps({"seq": 2, "type": "hitl_required", "data": {"amount": "250.00"}}),
+        )
+        await redis_client.publish(
+            channel,
+            json.dumps({"seq": 3, "type": "done", "data": {"reply": "Awaiting admin approval."}}),
+        )
+
+    publisher = asyncio.create_task(publish_resumed_events())
+    try:
+        reconnect_headers = {**charlie_headers, "Last-Event-ID": "1"}
+        async with client.stream("GET", stream_url, headers=reconnect_headers) as resp:
+            assert resp.status_code == 200
+            raw_stream = (await resp.aread()).decode("utf-8")
+    finally:
+        await publisher
+
+    assert "id: 1\n" not in raw_stream
+    assert raw_stream.count("id: 2\n") == 1
+    assert "event: hitl_required\n" in raw_stream
+    assert "id: 3\nevent: done\n" in raw_stream
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_returns_cached_terminal_result_if_already_finished(
+    client: AsyncClient,
+    bob_headers: dict[str, str],
+) -> None:
+    """If history is absent and worker already finished, cached job:result:{job_id} is returned."""
+    enqueue_resp = await client.post(
+        "/api/v1/chat",
+        headers=bob_headers,
+        json={"message": "Summarize open billing tickets"},
+    )
+    assert enqueue_resp.status_code == 202
+    job_id = enqueue_resp.json()["job_id"]
+    stream_url = enqueue_resp.json()["stream_url"]
+
+    redis_client = get_redis_client()
+    await redis_client.set(
+        f"{CHAT_RESULT_KEY_PREFIX}{job_id}",
+        json.dumps({"seq": 4, "type": "done", "data": {"actor": str(BOB_USER_ID), "reply": "All caught up."}}),
+        ex=60,
+    )
+
+    async with client.stream("GET", stream_url, headers=bob_headers) as resp:
+        assert resp.status_code == 200
+        body = (await resp.aread()).decode("utf-8")
+
+    assert "id: 4\nevent: done\n" in body
+    assert '"reply": "All caught up."' in body
