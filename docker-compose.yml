@@ -61,6 +61,9 @@ services:
       - JWT_ACCESS_TOKEN_EXPIRE_MINUTES=60
       - JWT_ISSUER=support-ai-backend
       - JWT_AUDIENCE=support-ai-services
+      - INTERNAL_SERVICE_KEY=${INTERNAL_SERVICE_KEY:-dev-internal-service-key-change-in-production}
+      - INTERNAL_SIGNATURE_MAX_SKEW_SECONDS=60
+      - ALLOWED_INTERNAL_SERVICES=mcp-service,agent-orchestrator
     healthcheck:
       test: [ "CMD", "curl", "-f", "http://localhost:8000/health/live" ]
       interval: 10s
