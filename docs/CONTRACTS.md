@@ -297,8 +297,14 @@ Financial mutations NEVER bypass `app/services/billing_service.py`, and all fina
   - Non-wildcard actors cannot approve and execute their own refund, and `requested_by == approver_id` is always rejected (`403 FORBIDDEN`).
 - **HITL Refund (`> $100.00`) — Single-Use Approval/Rejection & Orchestrator Resume:**
   1. Orchestrator/MCP detects `amount > 100.00`, pauses in `orchestrator_db`, and emits `hitl_required` (`invoice_id`, `amount`, `reason`, `idempotency_key`, `thread_id`, `execution_id`, `mode`) on `chat:events:{job_id}`.
-  2. Alice (`Org_Admin`) approves (`POST /api/v1/invoices/{invoice_id}/approve-refund`) or rejects (`POST /api/v1/invoices/{invoice_id}/reject-refund`) using her live JWT. Backend commits the `AuditLog` (`refund.approve` / `refund.reject`) and single-use execution lock (`hitl:decision:{org_id}:{execution_id|job_id}`) FIRST (`409 CONFLICT` on duplicate decision), then dispatches the decision payload (`decision_id`, `decision`, `job_id`, `execution_id`, `thread_id`, `mode`, `approval_token`) to Redis Stream `stream:hitl_decisions` (and `POST {ORCHESTRATOR_INTERNAL_URL}/internal/hitl/decision` with `X-Internal-Service-Key` if configured).
-  3. Refund execution runs either via `POST /api/v1/invoices/{invoice_id}/refund` (Admin/Staff live JWT) or `POST /api/v1/internal/invoices/{invoice_id}/refund` (`X-Internal-Service-Key` + `actor_id` + `org_id` verified live in PostgreSQL).
+  2. Alice (`Org_Admin`) approves (`POST /api/v1/invoices/{invoice_id}/approve-refund`) or rejects (`POST /api/v1/invoices/{invoice_id}/reject-refund`) using her live JWT. Backend commits the `AuditLog` (`refund.approve` / `refund.reject`) and single-use execution lock (`hitl:decision:{org_id}:{execution_id|job_id}`) FIRST (`409 CONFLICT` on duplicate decision), then dispatches the decision payload (`decision_id`, `decision`, `job_id`, `execution_id`, `thread_id`, `mode`, `approval_token`) to Redis Stream `stream:hitl_decisions` (and HMAC-signed `POST {ORCHESTRATOR_INTERNAL_URL}/internal/hitl/decision` if configured).
+  3. Refund execution runs either via `POST /api/v1/invoices/{invoice_id}/refund` (Admin/Staff live JWT) or `POST /api/v1/internal/invoices/{invoice_id}/refund` (`actor_id` + `org_id` verified live in PostgreSQL).
+- **Internal Service-to-Service HMAC-SHA256 Signing (Zero Raw Secrets on the Wire):**
+  - Both `/api/v1/internal/*` (inbound from `mcp-service` / `agent-orchestrator`) and `/internal/hitl/decision` (outbound from `agentic-backend`) authenticate with 3 headers:
+    - `X-Service-Id`: `"mcp-service"` | `"agent-orchestrator"` | `"agentic-backend"`
+    - `X-Timestamp`: Unix epoch seconds (`abs(now - ts) <= 60s`)
+    - `X-Service-Signature`: `HMAC_SHA256(INTERNAL_SERVICE_KEY, f"{service_id}:{timestamp}:{method}:{path}:{sha256(raw_body)}")` (single-use within 120s via Redis replay guard).
+  - Reverse proxies / Next.js edge MUST block `/api/v1/internal/*` from external public traffic.
 
 ---
 

@@ -3,6 +3,9 @@ Security, Cryptography, and Token Management.
 Handles bcrypt password hashing and RFC 7519 Lean JWT creation/validation.
 """
 
+import hashlib
+import hmac
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID
@@ -97,3 +100,58 @@ def decode_access_token(token: str) -> dict[str, Any]:
         raise AuthError("Token has expired", code="UNAUTHORIZED") from e
     except jwt.InvalidTokenError as e:
         raise AuthError(f"Invalid token: {e}", code="UNAUTHORIZED") from e
+
+
+# ── Internal Service-to-Service HMAC-SHA256 Request Signing ──────────────────
+
+def compute_body_sha256(body: bytes) -> str:
+    """Return lowercase hex SHA-256 digest of raw HTTP request body bytes."""
+    return hashlib.sha256(body).hexdigest()
+
+
+def build_internal_signature(
+    *,
+    service_id: str,
+    timestamp: int,
+    method: str,
+    path: str,
+    body: bytes,
+    secret: str,
+) -> str:
+    """
+    Compute HMAC-SHA256 signature binding service identity, timestamp, HTTP method,
+    request path, and SHA-256 body digest so secrets never travel over HTTP.
+    """
+    body_hash = compute_body_sha256(body)
+    canonical = f"{service_id}:{timestamp}:{method.upper()}:{path}:{body_hash}"
+    return hmac.new(
+        secret.encode("utf-8"),
+        canonical.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def sign_internal_headers(
+    *,
+    service_id: str,
+    method: str,
+    path: str,
+    body: bytes,
+    secret: str | None = None,
+    timestamp: int | None = None,
+) -> dict[str, str]:
+    """Generate X-Service-Id, X-Timestamp, and X-Service-Signature headers."""
+    ts = int(time.time()) if timestamp is None else timestamp
+    sig = build_internal_signature(
+        service_id=service_id,
+        timestamp=ts,
+        method=method,
+        path=path,
+        body=body,
+        secret=secret or settings.INTERNAL_SERVICE_KEY,
+    )
+    return {
+        "X-Service-Id": service_id,
+        "X-Timestamp": str(ts),
+        "X-Service-Signature": sig,
+    }

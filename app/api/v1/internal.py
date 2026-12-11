@@ -1,21 +1,24 @@
 """
 Internal Service-to-Service API Routes (/api/v1/internal/*).
-Authenticated via X-Internal-Service-Key (zero raw user JWTs required) and
-live PostgreSQL RBAC re-verification for Orchestrator/MCP financial mutations.
+Authenticated via HMAC-SHA256 timestamped request signing (zero raw secrets or user JWTs
+on the wire) plus live PostgreSQL RBAC re-verification for MCP/Orchestrator mutations.
 """
 
 from __future__ import annotations
 
 import hmac
+import time
 import uuid
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.dependencies import resolve_live_user_by_id
+from app.core.redis import get_redis_client
+from app.core.security import build_internal_signature
 from app.schemas.billing import InternalRefundRequest, RefundRequest, RefundResponse
 from app.services import billing_service
 from app.services.billing_service import (
@@ -28,18 +31,84 @@ settings = get_settings()
 router = APIRouter(prefix="/internal", tags=["Internal Service Endpoints"])
 
 
-def verify_internal_service_key(
-    x_internal_service_key: Optional[str] = Header(default=None, alias="X-Internal-Service-Key"),
-) -> None:
-    """Authenticate internal microservice requests using constant-time key comparison."""
-    if not x_internal_service_key or not hmac.compare_digest(
-        x_internal_service_key,
-        settings.INTERNAL_SERVICE_KEY,
-    ):
+async def verify_internal_service_signature(
+    request: Request,
+    x_service_id: Optional[str] = Header(default=None, alias="X-Service-Id"),
+    x_timestamp: Optional[str] = Header(default=None, alias="X-Timestamp"),
+    x_service_signature: Optional[str] = Header(default=None, alias="X-Service-Signature"),
+) -> str:
+    """
+    Verify timestamped HMAC-SHA256 service signature and enforce 60s skew + replay window.
+    Canonical string: "{service_id}:{timestamp}:{method}:{path}:{sha256(body)}".
+    """
+    if not x_service_id or not x_timestamp or not x_service_signature:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or missing internal service credential",
+            detail="Missing internal HMAC authentication headers",
         )
+
+    allowed_services = {
+        s.strip() for s in settings.ALLOWED_INTERNAL_SERVICES.split(",") if s.strip()
+    }
+    service_id = x_service_id.strip()
+    if service_id not in allowed_services:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Unknown internal service identity",
+        )
+
+    try:
+        req_ts = int(x_timestamp.strip())
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Malformed X-Timestamp header",
+        ) from exc
+
+    now_ts = int(time.time())
+    if abs(now_ts - req_ts) > settings.INTERNAL_SIGNATURE_MAX_SKEW_SECONDS:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Internal request signature expired or clock skew exceeded",
+        )
+
+    raw_body = await request.body()
+    expected_sig = build_internal_signature(
+        service_id=service_id,
+        timestamp=req_ts,
+        method=request.method,
+        path=request.url.path,
+        body=raw_body,
+        secret=settings.INTERNAL_SERVICE_KEY,
+    )
+    sig_clean = x_service_signature.strip().lower()
+    if not hmac.compare_digest(sig_clean, expected_sig):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid internal service signature",
+        )
+
+    # Single-use signature replay guard within 2x skew window
+    replay_ttl = settings.INTERNAL_SIGNATURE_MAX_SKEW_SECONDS * 2
+    try:
+        redis_client = get_redis_client()
+        claimed = await redis_client.set(
+            f"internal:sig:{service_id}:{sig_clean}",
+            "1",
+            nx=True,
+            ex=replay_ttl,
+        )
+        if not claimed:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Replayed internal request signature rejected",
+            )
+    except HTTPException:
+        raise
+    except Exception:
+        pass
+
+    return service_id
 
 
 @router.post(
@@ -50,7 +119,7 @@ def verify_internal_service_key(
 async def internal_issue_refund(
     invoice_id: uuid.UUID,
     payload: InternalRefundRequest,
-    _auth: None = Depends(verify_internal_service_key),
+    _service_id: str = Depends(verify_internal_service_signature),
     db: AsyncSession = Depends(get_db),
 ) -> RefundResponse:
     """

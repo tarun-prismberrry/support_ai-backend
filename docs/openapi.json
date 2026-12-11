@@ -1142,7 +1142,7 @@
             }
           },
           {
-            "name": "X-Internal-Service-Key",
+            "name": "X-Service-Id",
             "in": "header",
             "required": false,
             "schema": {
@@ -1154,7 +1154,39 @@
                   "type": "null"
                 }
               ],
-              "title": "X-Internal-Service-Key"
+              "title": "X-Service-Id"
+            }
+          },
+          {
+            "name": "X-Timestamp",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Timestamp"
+            }
+          },
+          {
+            "name": "X-Service-Signature",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Service-Signature"
             }
           }
         ],

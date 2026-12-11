@@ -6,6 +6,7 @@ Tests invoice queries, approval tokens, HMAC verification, balance checks, and i
 from __future__ import annotations
 
 import json
+import time
 import uuid
 from decimal import Decimal
 
@@ -13,9 +14,9 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
 
-from app.core.config import get_settings
 from app.core.database import async_session_factory, set_db_tenant_context
 from app.core.redis import get_redis_client
+from app.core.security import sign_internal_headers
 from app.models.billing import Invoice
 from app.models.tenant import Role, RolePermission
 from app.models.user import User
@@ -245,10 +246,9 @@ async def test_internal_refund_endpoint_and_hitl_decision_dispatch(
     alice_headers: dict[str, str],
 ) -> None:
     """
-    Verifies POST /api/v1/internal/invoices/{id}/refund auth + live RBAC + idempotency,
-    and verifies single-use HITL approve/reject dispatch to stream:hitl_decisions.
+    Verifies POST /api/v1/internal/invoices/{id}/refund HMAC timestamped signing,
+    skew/tamper/replay rejection, live RBAC, and single-use HITL decision dispatch.
     """
-    settings = get_settings()
     redis_client = get_redis_client()
     await redis_client.delete(HITL_DECISIONS_STREAM)
 
@@ -269,48 +269,103 @@ async def test_internal_refund_endpoint_and_hitl_decision_dispatch(
         )
         await db.commit()
 
-    # 1. Missing/invalid X-Internal-Service-Key -> 401
-    bad_key_resp = await client.post(
-        f"/api/v1/internal/invoices/{test_inv_id}/refund",
+    internal_path = f"/api/v1/internal/invoices/{test_inv_id}/refund"
+
+    def signed_post_args(body_dict: dict, *, service_id: str = "mcp-service", timestamp: int | None = None):
+        raw_body = json.dumps(body_dict).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            **sign_internal_headers(
+                service_id=service_id,
+                method="POST",
+                path=internal_path,
+                body=raw_body,
+                timestamp=timestamp,
+            ),
+        }
+        return raw_body, headers
+
+    # 1. Missing HMAC headers -> 401
+    missing_hdr_resp = await client.post(
+        internal_path,
         json={
             "actor_id": str(BOB_USER_ID),
             "org_id": str(ORG_A_ID),
             "amount": "25.00",
-            "reason": "Missing internal key",
+            "reason": "Missing internal signature",
             "idempotency_key": f"int-bad-{uuid.uuid4()}",
         },
     )
-    assert bad_key_resp.status_code == 401
+    assert missing_hdr_resp.status_code == 401
 
-    # 2. Valid internal key + Bob <= $100 executes cleanly
-    internal_headers = {"X-Internal-Service-Key": settings.INTERNAL_SERVICE_KEY}
+    # 2. Expired timestamp (>60s skew) -> 401
+    expired_body, expired_headers = signed_post_args(
+        {
+            "actor_id": str(BOB_USER_ID),
+            "org_id": str(ORG_A_ID),
+            "amount": "25.00",
+            "reason": "Expired signature test",
+            "idempotency_key": f"int-exp-{uuid.uuid4()}",
+        },
+        timestamp=int(time.time()) - 120,
+    )
+    assert (await client.post(internal_path, content=expired_body, headers=expired_headers)).status_code == 401
+
+    # 3. Unknown service ID -> 401
+    unk_body, unk_headers = signed_post_args(
+        {
+            "actor_id": str(BOB_USER_ID),
+            "org_id": str(ORG_A_ID),
+            "amount": "25.00",
+            "reason": "Unknown service ID test",
+            "idempotency_key": f"int-unk-{uuid.uuid4()}",
+        },
+        service_id="rogue-service",
+    )
+    assert (await client.post(internal_path, content=unk_body, headers=unk_headers)).status_code == 401
+
+    # 4. Tampered body (signature mismatch) -> 401
+    orig_body, orig_headers = signed_post_args(
+        {
+            "actor_id": str(BOB_USER_ID),
+            "org_id": str(ORG_A_ID),
+            "amount": "25.00",
+            "reason": "Original amount",
+            "idempotency_key": f"int-tamper-{uuid.uuid4()}",
+        }
+    )
+    tampered_body = orig_body.replace(b'"25.00"', b'"99.00"')
+    assert (await client.post(internal_path, content=tampered_body, headers=orig_headers)).status_code == 401
+
+    # 5. Valid signed request + Bob <= $100 executes cleanly, and exact replay is blocked (401)
     idem_key = f"int-ok-{uuid.uuid4()}"
-    ok_resp = await client.post(
-        f"/api/v1/internal/invoices/{test_inv_id}/refund",
-        headers=internal_headers,
-        json={
+    ok_body, ok_headers = signed_post_args(
+        {
             "actor_id": str(BOB_USER_ID),
             "org_id": str(ORG_A_ID),
             "amount": "50.00",
             "reason": "Autonomous <= $100 MCP refund",
             "idempotency_key": idem_key,
-        },
+        }
     )
+    ok_resp = await client.post(internal_path, content=ok_body, headers=ok_headers)
     assert ok_resp.status_code == 200
     assert Decimal(str(ok_resp.json()["remaining_balance"])) == Decimal("150.00")
 
-    # 3. Internal > $100 without approval_token -> 400 REQUIRES_APPROVAL
-    req_app_resp = await client.post(
-        f"/api/v1/internal/invoices/{test_inv_id}/refund",
-        headers=internal_headers,
-        json={
+    replay_sig_resp = await client.post(internal_path, content=ok_body, headers=ok_headers)
+    assert replay_sig_resp.status_code == 401
+
+    # 6. Internal > $100 without approval_token -> 400 REQUIRES_APPROVAL
+    hitl_body, hitl_headers = signed_post_args(
+        {
             "actor_id": str(BOB_USER_ID),
             "org_id": str(ORG_A_ID),
             "amount": "150.00",
             "reason": "Needs HITL approval",
             "idempotency_key": f"int-hitl-{uuid.uuid4()}",
-        },
+        }
     )
+    req_app_resp = await client.post(internal_path, content=hitl_body, headers=hitl_headers)
     assert req_app_resp.status_code == 400
     assert req_app_resp.json()["error"]["code"] == "REQUIRES_APPROVAL"
 

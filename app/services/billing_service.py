@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.audit import record_audit_log
 from app.core.config import get_settings
 from app.core.redis import get_redis_client
+from app.core.security import sign_internal_headers
 from app.models.audit import AuditLog
 from app.models.billing import Invoice
 from app.models.user import Customer
@@ -266,13 +267,24 @@ async def _dispatch_hitl_decision(payload: dict[str, Any]) -> bool:
         pass
 
     if settings.ORCHESTRATOR_INTERNAL_URL:
-        callback_url = f"{settings.ORCHESTRATOR_INTERNAL_URL.rstrip('/')}/internal/hitl/decision"
+        callback_path = "/internal/hitl/decision"
+        callback_url = f"{settings.ORCHESTRATOR_INTERNAL_URL.rstrip('/')}{callback_path}"
+        raw_body = json.dumps(payload).encode("utf-8")
+        signed_headers = {
+            "Content-Type": "application/json",
+            **sign_internal_headers(
+                service_id="agentic-backend",
+                method="POST",
+                path=callback_path,
+                body=raw_body,
+            ),
+        }
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
                 resp = await client.post(
                     callback_url,
-                    json=payload,
-                    headers={"X-Internal-Service-Key": settings.INTERNAL_SERVICE_KEY},
+                    content=raw_body,
+                    headers=signed_headers,
                 )
                 if resp.status_code < 300:
                     dispatched = True
