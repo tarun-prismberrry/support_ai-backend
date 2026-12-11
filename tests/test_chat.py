@@ -15,9 +15,11 @@ import pytest
 from httpx import AsyncClient
 
 from app.core.redis import get_redis_client
+from app.scripts.mock_orchestrator import process_entry
 from app.services.chat_service import (
     CHAT_EVENT_CHANNEL_PREFIX,
     CHAT_HISTORY_KEY_PREFIX,
+    CHAT_JOBS_CONSUMER_GROUP,
     CHAT_JOBS_STREAM,
     CHAT_RESULT_KEY_PREFIX,
 )
@@ -247,3 +249,57 @@ async def test_stream_chat_returns_cached_terminal_result_if_already_finished(
 
     assert "id: 4\nevent: done\n" in body
     assert '"reply": "All caught up."' in body
+
+
+@pytest.mark.asyncio
+async def test_chat_job_status_and_mock_worker_stream_roundtrip(
+    client: AsyncClient,
+    charlie_headers: dict[str, str],
+    bob_headers: dict[str, str],
+) -> None:
+    """Consumer group is bootstrapped, status reflects queued -> done, and mock worker acks."""
+    redis_client = get_redis_client()
+    await redis_client.delete(CHAT_JOBS_STREAM)
+
+    enqueue_resp = await client.post(
+        "/api/v1/chat",
+        headers=charlie_headers,
+        json={"message": "Check SLA policy"},
+    )
+    assert enqueue_resp.status_code == 202
+    job_id = enqueue_resp.json()["job_id"]
+
+    # Consumer group must exist automatically
+    groups = await redis_client.xinfo_groups(CHAT_JOBS_STREAM)
+    assert any(
+        (g[b"name"] if b"name" in g else g["name"]) in (CHAT_JOBS_CONSUMER_GROUP.encode(), CHAT_JOBS_CONSUMER_GROUP)
+        for g in groups
+    )
+
+    # Queued status for Charlie; 404 for Bob
+    status_resp = await client.get(f"/api/v1/chat/{job_id}", headers=charlie_headers)
+    assert status_resp.status_code == 200
+    assert status_resp.json()["status"] == "queued"
+    assert (await client.get(f"/api/v1/chat/{job_id}", headers=bob_headers)).status_code == 404
+
+    # Read from consumer group and execute mock_orchestrator worker step
+    batches = await redis_client.xreadgroup(
+        groupname=CHAT_JOBS_CONSUMER_GROUP,
+        consumername="test-worker",
+        streams={CHAT_JOBS_STREAM: ">"},
+        count=1,
+    )
+    assert len(batches) == 1
+    _stream_name, entries = batches[0]
+    entry_id, fields = entries[0]
+    await process_entry(entry_id, fields, "test-worker")
+
+    done_resp = await client.get(f"/api/v1/chat/{job_id}", headers=charlie_headers)
+    assert done_resp.status_code == 200
+    assert done_resp.json()["status"] == "done"
+    assert "Processed via Redis Stream worker" in done_resp.json()["result"]["reply"]
+
+    # Pending entry list should be empty after XACK
+    pending = await redis_client.xpending(CHAT_JOBS_STREAM, CHAT_JOBS_CONSUMER_GROUP)
+    pending_count = pending[b"pending"] if b"pending" in pending else pending["pending"]
+    assert pending_count == 0

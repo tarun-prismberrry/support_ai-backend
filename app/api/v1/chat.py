@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.dependencies import UserContext, get_current_user
-from app.schemas.chat import ChatAcceptedResponse, ChatRequest
+from app.schemas.chat import ChatAcceptedResponse, ChatJobStatusResponse, ChatRequest
 from app.services import chat_service
 
 router = APIRouter(prefix="/chat", tags=["Async Chat Gateway"])
@@ -51,6 +51,30 @@ async def enqueue_chat(
             db,
             current_user=current_user,
             payload=payload,
+        )
+    except chat_service.ChatNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except chat_service.ChatServiceUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
+
+@router.get(
+    "/{job_id}",
+    response_model=ChatJobStatusResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def get_chat_status(
+    job_id: uuid.UUID,
+    current_user: UserContext = Depends(get_current_user),
+) -> ChatJobStatusResponse:
+    """Inspect current queue/completion status for a chat job owned by the caller."""
+    try:
+        return await chat_service.get_chat_job_status(
+            job_id=job_id,
+            current_user=current_user,
         )
     except chat_service.ChatNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc

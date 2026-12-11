@@ -13,15 +13,19 @@ from collections.abc import AsyncGenerator
 from datetime import datetime, timezone
 from typing import Any, Optional
 
+from redis.exceptions import ResponseError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.dependencies import UserContext
 from app.core.redis import get_redis_client
 from app.models.ticket import Ticket
-from app.schemas.chat import ChatAcceptedResponse, ChatRequest
+from app.schemas.chat import ChatAcceptedResponse, ChatJobStatusResponse, ChatRequest
 
 CHAT_JOBS_STREAM = "stream:chat_jobs"
+CHAT_JOBS_CONSUMER_GROUP = "orchestrator_workers"
+CHAT_JOBS_DLQ_STREAM = "stream:chat_jobs:dlq"
+CHAT_JOBS_MAXLEN = 10000
 CHAT_JOB_META_PREFIX = "chat:job:"
 CHAT_HISTORY_KEY_PREFIX = "chat:history:"
 CHAT_EVENT_CHANNEL_PREFIX = "chat:events:"
@@ -36,6 +40,27 @@ class ChatNotFoundError(LookupError):
 
 class ChatServiceUnavailableError(RuntimeError):
     """Raised when Redis Streams / PubSub infrastructure cannot be reached."""
+
+
+async def ensure_chat_stream_groups() -> None:
+    """
+    Idempotently create the `orchestrator_workers` consumer group on `stream:chat_jobs`.
+    Safe to call at startup and before enqueueing; ignores BUSYGROUP if already present.
+    """
+    try:
+        redis_client = get_redis_client()
+        await redis_client.xgroup_create(
+            name=CHAT_JOBS_STREAM,
+            groupname=CHAT_JOBS_CONSUMER_GROUP,
+            id="0",
+            mkstream=True,
+        )
+    except ResponseError as exc:
+        if "BUSYGROUP" not in str(exc):
+            raise
+    except Exception:
+        # Allow app boot / non-Redis tests even if Redis is temporarily unavailable
+        pass
 
 
 def format_sse_event(
@@ -129,6 +154,7 @@ async def enqueue_chat_job(
 
     try:
         redis_client = get_redis_client()
+        await ensure_chat_stream_groups()
         await redis_client.set(
             f"{CHAT_JOB_META_PREFIX}{job_id}",
             json.dumps(job_meta),
@@ -137,6 +163,8 @@ async def enqueue_chat_job(
         await redis_client.xadd(
             CHAT_JOBS_STREAM,
             {"payload": json.dumps(job_payload)},
+            maxlen=CHAT_JOBS_MAXLEN,
+            approximate=True,
         )
     except Exception as exc:
         raise ChatServiceUnavailableError("Failed to enqueue chat job to Redis") from exc
@@ -152,7 +180,7 @@ async def verify_chat_job_access(
     *,
     job_id: uuid.UUID,
     current_user: UserContext,
-) -> None:
+) -> dict[str, Any]:
     """Verify the chat job exists and belongs to the authenticated caller and tenant."""
     try:
         redis_client = get_redis_client()
@@ -169,6 +197,40 @@ async def verify_chat_job_access(
         or meta.get("user_id") != str(current_user.user_id)
     ):
         raise ChatNotFoundError("Chat job not found")
+    return meta
+
+
+async def get_chat_job_status(
+    *,
+    job_id: uuid.UUID,
+    current_user: UserContext,
+) -> ChatJobStatusResponse:
+    """Return current status ('queued', 'done', or 'error') and terminal payload if finished."""
+    meta = await verify_chat_job_access(job_id=job_id, current_user=current_user)
+    thread_id = uuid.UUID(meta["thread_id"])
+
+    try:
+        redis_client = get_redis_client()
+        raw_result = await redis_client.get(f"{CHAT_RESULT_KEY_PREFIX}{job_id}")
+    except Exception as exc:
+        raise ChatServiceUnavailableError("Failed to read chat job result from Redis") from exc
+
+    if not raw_result:
+        return ChatJobStatusResponse(
+            job_id=job_id,
+            thread_id=thread_id,
+            status="queued",
+            result=None,
+        )
+
+    _seq, event_type, event_data = _parse_event_message(raw_result)
+    status_val = "error" if event_type == "error" else "done"
+    return ChatJobStatusResponse(
+        job_id=job_id,
+        thread_id=thread_id,
+        status=status_val,
+        result=event_data if isinstance(event_data, dict) else {"value": event_data},
+    )
 
 
 async def stream_chat_events(

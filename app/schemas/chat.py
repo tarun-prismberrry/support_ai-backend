@@ -6,7 +6,7 @@ Matches CONTRACTS.md v4.0 Section 5.
 from __future__ import annotations
 
 import uuid
-from typing import Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -34,3 +34,12 @@ class ChatAcceptedResponse(BaseModel):
     job_id: uuid.UUID
     thread_id: uuid.UUID
     stream_url: str
+
+
+class ChatJobStatusResponse(BaseModel):
+    """Polling/inspection view of an asynchronous chat job."""
+
+    job_id: uuid.UUID
+    thread_id: uuid.UUID
+    status: Literal["queued", "done", "error"]
+    result: Optional[dict[str, Any]] = None

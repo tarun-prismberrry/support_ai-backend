@@ -29,6 +29,7 @@ from app.api.v1.users import router as users_router
 from app.core.config import get_settings
 from app.core.database import engine
 from app.core.redis import close_redis_pool
+from app.services.chat_service import ensure_chat_stream_groups
 
 settings = get_settings()
 
@@ -47,6 +48,7 @@ STATUS_TO_ERROR_CODE: dict[int, str] = {
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     """Manage startup and graceful shutdown of shared infrastructure pools."""
+    await ensure_chat_stream_groups()
     yield
     await engine.dispose()
     await close_redis_pool()

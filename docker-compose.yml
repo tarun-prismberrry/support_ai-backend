@@ -22,6 +22,7 @@ services:
     image: redis:7-alpine
     container_name: support_ai_redis
     restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
     ports:
       - "${REDIS_PORT:-6379}:6379"
     volumes:
@@ -53,6 +54,8 @@ services:
       - DATABASE_URL=postgresql+asyncpg://app_user:app_pass@postgres:5432/support_ai_db
       - DATABASE_URL_SYNC=postgresql://postgres:postgres@postgres:5432/support_ai_db
       - REDIS_URL=redis://redis:6379/0
+      - DB_POOL_SIZE=5
+      - DB_MAX_OVERFLOW=5
       - JWT_SECRET_KEY=dev-secret-key-change-in-production-min-32-chars
       - JWT_ALGORITHM=HS256
       - JWT_ACCESS_TOKEN_EXPIRE_MINUTES=60
