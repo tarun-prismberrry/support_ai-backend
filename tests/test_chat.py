@@ -67,13 +67,54 @@ async def test_enqueue_chat_pushes_context_without_raw_jwt(
     assert payload["job_id"] == str(job_id)
     assert payload["thread_id"] == str(thread_id)
     assert payload["ticket_id"] == str(CHARLIE_TICKET_ID)
+    assert payload["mode"] == "customer"
     assert payload["message"] == "Where is my refund for invoice #104?"
     assert payload["context"]["user_id"] == str(CHARLIE_USER_ID)
     assert payload["context"]["org_id"] == str(ORG_A_ID)
     assert payload["context"]["customer_id"] == str(CHARLIE_CUSTOMER_ID)
     assert payload["context"]["role"] == "End_Customer"
+    assert payload["context"]["mode"] == "customer"
     assert "ticket.write:own" in payload["context"]["permissions"]
     assert payload["context"]["authorized_kb_tiers"] == ["public"]
+
+
+@pytest.mark.asyncio
+async def test_chat_mode_authorization_separates_customer_and_copilot(
+    client: AsyncClient,
+    charlie_headers: dict[str, str],
+    bob_headers: dict[str, str],
+) -> None:
+    """Customers are blocked from copilot mode (403); staff copilot mode propagates to Redis."""
+    charlie_copilot = await client.post(
+        "/api/v1/chat",
+        headers=charlie_headers,
+        json={"mode": "copilot", "message": "Try internal copilot"},
+    )
+    assert charlie_copilot.status_code == 403
+
+    redis_client = get_redis_client()
+    await redis_client.delete(CHAT_JOBS_STREAM)
+
+    bob_copilot = await client.post(
+        "/api/v1/chat",
+        headers=bob_headers,
+        json={
+            "mode": "copilot",
+            "ticket_id": str(CHARLIE_TICKET_ID),
+            "message": "Summarize this ticket privately",
+        },
+    )
+    assert bob_copilot.status_code == 202
+    assert bob_copilot.json()["mode"] == "copilot"
+
+    entries = await redis_client.xrange(CHAT_JOBS_STREAM, count=5)
+    assert len(entries) == 1
+    _id, fields = entries[0]
+    raw_payload = fields[b"payload"] if b"payload" in fields else fields["payload"]
+    payload = json.loads(raw_payload.decode("utf-8") if isinstance(raw_payload, bytes) else raw_payload)
+    assert payload["mode"] == "copilot"
+    assert payload["context"]["mode"] == "copilot"
+    assert "jwt_token" not in payload
 
 
 @pytest.mark.asyncio

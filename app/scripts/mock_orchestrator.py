@@ -126,8 +126,9 @@ async def process_entry(entry_id: bytes | str, fields: dict[Any, Any], worker_id
             )
             await asyncio.sleep(0.2)
             reply = (
-                f"[{context.get('role')}] Processed via Redis Stream worker "
-                f"(org={context.get('org_id')}, tiers={context.get('authorized_kb_tiers')}): "
+                f"[{context.get('role')} · mode={job.get('mode', 'customer')}] Processed via Redis Stream worker "
+                f"(user={context.get('user_id')}, org={context.get('org_id')}, "
+                f"perms={context.get('permissions')}, tiers={context.get('authorized_kb_tiers')}): "
                 f'"{message}"'
             )
 

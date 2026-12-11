@@ -20,6 +20,7 @@ from app.api.v1.auth import router as auth_router
 from app.api.v1.chat import router as chat_router
 from app.api.v1.customers import router as customers_router
 from app.api.v1.health import router as health_router
+from app.api.v1.internal import router as internal_router
 from app.api.v1.invoices import router as invoices_router
 from app.api.v1.kb import router as kb_router
 from app.api.v1.notes import router as notes_router
@@ -119,6 +120,7 @@ def create_app() -> FastAPI:
         tickets_router,
         notes_router,
         invoices_router,
+        internal_router,
         roles_router,
         customers_router,
         kb_router,

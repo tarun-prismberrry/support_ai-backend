@@ -52,6 +52,8 @@ async def enqueue_chat(
             current_user=current_user,
             payload=payload,
         )
+    except chat_service.ChatForbiddenError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except chat_service.ChatNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except chat_service.ChatServiceUnavailableError as exc:

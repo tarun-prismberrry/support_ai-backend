@@ -19,8 +19,8 @@ class TicketMessageCreate(BaseModel):
     sender_type: Optional[str] = Field(
         default=None,
         description=(
-            "Optional sender override ('customer', 'support_agent', 'ai_agent'). "
-            "Auto-detected from auth token if omitted."
+            "Deprecated: sender_type is strictly derived from the authenticated caller "
+            "('customer' or 'support_agent'). Mismatched spoofing values are rejected with 403."
         ),
     )
 

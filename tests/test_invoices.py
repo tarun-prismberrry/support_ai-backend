@@ -5,15 +5,22 @@ Tests invoice queries, approval tokens, HMAC verification, balance checks, and i
 
 from __future__ import annotations
 
+import json
 import uuid
 from decimal import Decimal
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import select
 
+from app.core.config import get_settings
 from app.core.database import async_session_factory, set_db_tenant_context
+from app.core.redis import get_redis_client
 from app.models.billing import Invoice
-from tests.conftest import ORG_A_ID
+from app.models.tenant import Role, RolePermission
+from app.models.user import User
+from app.services.billing_service import HITL_DECISIONS_STREAM
+from tests.conftest import ALICE_USER_ID, BOB_USER_ID, ORG_A_ID, _mint_headers
 
 # Charlie's flagship $250 invoice ID from seed.py
 CHARLIE_INVOICE_ID = uuid.uuid5(uuid.NAMESPACE_DNS, "invoice-charlie-refund-target")
@@ -125,3 +132,249 @@ async def test_full_hitl_refund_workflow(
     replay_result = replay_resp.json()
     assert replay_result["idempotency_key"] == idempotency_key
     assert "previously processed" in replay_result["message"]
+
+
+@pytest.mark.asyncio
+async def test_refund_approve_permission_separation_and_separation_of_duties(
+    client: AsyncClient,
+    alice_headers: dict[str, str],
+    bob_headers: dict[str, str],
+) -> None:
+    """Support_Agent Bob (refund.issue only) cannot approve/reject refunds; self-approval blocked."""
+    # Bob lacks 'refund.approve' -> 403 on both approve-refund and reject-refund
+    approve_bob = await client.post(
+        f"/api/v1/invoices/{CHARLIE_INVOICE_ID}/approve-refund",
+        json={"amount": "150.00"},
+        headers=bob_headers,
+    )
+    assert approve_bob.status_code == 403
+
+    reject_bob = await client.post(
+        f"/api/v1/invoices/{CHARLIE_INVOICE_ID}/reject-refund",
+        json={"amount": "150.00", "reason": "Insufficient proof"},
+        headers=bob_headers,
+    )
+    assert reject_bob.status_code == 403
+
+    # Separation of duties: Alice cannot approve a request where requested_by == Alice
+    self_approve = await client.post(
+        f"/api/v1/invoices/{CHARLIE_INVOICE_ID}/approve-refund",
+        json={"amount": "150.00", "requested_by": str(ALICE_USER_ID)},
+        headers=alice_headers,
+    )
+    assert self_approve.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_live_financial_auth_blocks_revoked_permission_even_with_stale_redis_cache(
+    client: AsyncClient,
+    alice_headers: dict[str, str],
+) -> None:
+    """Financial routes bypass stale 300s Redis cache and block revoked roles immediately."""
+    # Create a custom user & role with 'refund.issue' first, warm Redis cache via /auth/me,
+    # then drop the role's permission in DB WITHOUT clearing Redis cache -> /refund must 403.
+    role_resp = await client.post(
+        "/api/v1/roles",
+        headers=alice_headers,
+        json={
+            "name": f"TempBilling-{uuid.uuid4().hex[:6]}",
+            "description": "Temp role for stale cache test",
+            "permission_slugs": ["refund.issue"],
+        },
+    )
+    assert role_resp.status_code == 201
+    role_id = uuid.UUID(role_resp.json()["id"])
+
+    user_resp = await client.post(
+        "/api/v1/users",
+        headers=alice_headers,
+        json={
+            "email": f"temp-billing-{uuid.uuid4().hex[:6]}@orga.com",
+            "full_name": "Temp Billing User",
+            "password": "Password123!",
+            "role_id": str(role_id),
+        },
+    )
+    assert user_resp.status_code == 201
+    temp_user_id = uuid.UUID(user_resp.json()["id"])
+    temp_headers = _mint_headers(temp_user_id)
+
+    try:
+        # Warm Redis cache with 'refund.issue'
+        me_resp = await client.get("/api/v1/auth/me", headers=temp_headers)
+        assert me_resp.status_code == 200
+        assert "refund.issue" in me_resp.json()["permissions"]
+
+        # Revoke 'refund.issue' directly in DB (simulating stale Redis cache)
+        async with async_session_factory() as db:
+            await set_db_tenant_context(db, ORG_A_ID)
+            from sqlalchemy import delete
+            await db.execute(delete(RolePermission).where(RolePermission.role_id == role_id))
+            await db.commit()
+
+        # Stale Redis cache still returns 'refund.issue' on /auth/me,
+        # but live financial authorization on /refund MUST reject with 403!
+        stale_me = await client.get("/api/v1/auth/me", headers=temp_headers)
+        assert "refund.issue" in stale_me.json()["permissions"]
+
+        refund_resp = await client.post(
+            f"/api/v1/invoices/{CHARLIE_INVOICE_ID}/refund",
+            headers=temp_headers,
+            json={
+                "amount": "10.00",
+                "reason": "Stale cache security check",
+                "idempotency_key": f"stale-cache-{uuid.uuid4()}",
+            },
+        )
+        assert refund_resp.status_code == 403
+    finally:
+        async with async_session_factory() as db:
+            await set_db_tenant_context(db, ORG_A_ID)
+            user_obj = (await db.execute(select(User).where(User.id == temp_user_id))).scalar_one_or_none()
+            if user_obj:
+                await db.delete(user_obj)
+            role_obj = (await db.execute(select(Role).where(Role.id == role_id))).scalar_one_or_none()
+            if role_obj:
+                await db.delete(role_obj)
+            await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_internal_refund_endpoint_and_hitl_decision_dispatch(
+    client: AsyncClient,
+    alice_headers: dict[str, str],
+) -> None:
+    """
+    Verifies POST /api/v1/internal/invoices/{id}/refund auth + live RBAC + idempotency,
+    and verifies single-use HITL approve/reject dispatch to stream:hitl_decisions.
+    """
+    settings = get_settings()
+    redis_client = get_redis_client()
+    await redis_client.delete(HITL_DECISIONS_STREAM)
+
+    test_inv_id = uuid.uuid4()
+    async with async_session_factory() as db:
+        await set_db_tenant_context(db, ORG_A_ID)
+        db.add(
+            Invoice(
+                id=test_inv_id,
+                org_id=ORG_A_ID,
+                customer_id=uuid.UUID("ccccccc2-2222-2222-2222-222222222222"),
+                product_name="Internal Refund Test Product",
+                amount=Decimal("200.00"),
+                currency="USD",
+                status="paid",
+                refunded_amount=Decimal("0.00"),
+            )
+        )
+        await db.commit()
+
+    # 1. Missing/invalid X-Internal-Service-Key -> 401
+    bad_key_resp = await client.post(
+        f"/api/v1/internal/invoices/{test_inv_id}/refund",
+        json={
+            "actor_id": str(BOB_USER_ID),
+            "org_id": str(ORG_A_ID),
+            "amount": "25.00",
+            "reason": "Missing internal key",
+            "idempotency_key": f"int-bad-{uuid.uuid4()}",
+        },
+    )
+    assert bad_key_resp.status_code == 401
+
+    # 2. Valid internal key + Bob <= $100 executes cleanly
+    internal_headers = {"X-Internal-Service-Key": settings.INTERNAL_SERVICE_KEY}
+    idem_key = f"int-ok-{uuid.uuid4()}"
+    ok_resp = await client.post(
+        f"/api/v1/internal/invoices/{test_inv_id}/refund",
+        headers=internal_headers,
+        json={
+            "actor_id": str(BOB_USER_ID),
+            "org_id": str(ORG_A_ID),
+            "amount": "50.00",
+            "reason": "Autonomous <= $100 MCP refund",
+            "idempotency_key": idem_key,
+        },
+    )
+    assert ok_resp.status_code == 200
+    assert Decimal(str(ok_resp.json()["remaining_balance"])) == Decimal("150.00")
+
+    # 3. Internal > $100 without approval_token -> 400 REQUIRES_APPROVAL
+    req_app_resp = await client.post(
+        f"/api/v1/internal/invoices/{test_inv_id}/refund",
+        headers=internal_headers,
+        json={
+            "actor_id": str(BOB_USER_ID),
+            "org_id": str(ORG_A_ID),
+            "amount": "150.00",
+            "reason": "Needs HITL approval",
+            "idempotency_key": f"int-hitl-{uuid.uuid4()}",
+        },
+    )
+    assert req_app_resp.status_code == 400
+    assert req_app_resp.json()["error"]["code"] == "REQUIRES_APPROVAL"
+
+    # 4. Alice approves paused Orchestrator execution -> dispatches stream:hitl_decisions; replay -> 409
+    exec_id = uuid.uuid4()
+    job_id = uuid.uuid4()
+    thread_id = uuid.uuid4()
+    approve_resp = await client.post(
+        f"/api/v1/invoices/{test_inv_id}/approve-refund",
+        headers=alice_headers,
+        json={
+            "amount": "150.00",
+            "requested_by": str(BOB_USER_ID),
+            "job_id": str(job_id),
+            "execution_id": str(exec_id),
+            "thread_id": str(thread_id),
+            "mode": "customer",
+        },
+    )
+    assert approve_resp.status_code == 200
+    app_data = approve_resp.json()
+    assert app_data["resume_dispatched"] is True
+    assert app_data["decision_id"] is not None
+
+    # Duplicate decision for same execution_id -> 409 CONFLICT
+    dup_resp = await client.post(
+        f"/api/v1/invoices/{test_inv_id}/reject-refund",
+        headers=alice_headers,
+        json={
+            "amount": "150.00",
+            "reason": "Duplicate decision attempt",
+            "job_id": str(job_id),
+            "execution_id": str(exec_id),
+            "thread_id": str(thread_id),
+            "mode": "customer",
+        },
+    )
+    assert dup_resp.status_code == 409
+
+    # Fresh paused execution rejected -> invoice balance stays $150.00, stream gets decision='rejected'
+    exec_id_2 = uuid.uuid4()
+    reject_resp = await client.post(
+        f"/api/v1/invoices/{test_inv_id}/reject-refund",
+        headers=alice_headers,
+        json={
+            "amount": "150.00",
+            "reason": "Outside refund policy window",
+            "requested_by": str(BOB_USER_ID),
+            "execution_id": str(exec_id_2),
+            "thread_id": str(thread_id),
+            "mode": "customer",
+        },
+    )
+    assert reject_resp.status_code == 200
+    assert reject_resp.json()["status"] == "rejected"
+    assert reject_resp.json()["resume_dispatched"] is True
+
+    stream_entries = await redis_client.xrange(HITL_DECISIONS_STREAM, count=10)
+    assert len(stream_entries) == 2
+    decisions = [
+        json.loads((f[b"payload"] if b"payload" in f else f["payload"]).decode("utf-8"))
+        for _id, f in stream_entries
+    ]
+    assert decisions[0]["decision"] == "approved"
+    assert decisions[0]["mode"] == "customer"
+    assert decisions[1]["decision"] == "rejected"
+    assert decisions[1]["approval_token"] is None

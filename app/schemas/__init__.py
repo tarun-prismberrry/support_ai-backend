@@ -8,9 +8,12 @@ from app.schemas.auth import LoginRequest, TokenResponse
 from app.schemas.billing import (
     ApproveRefundRequest,
     ApproveRefundResponse,
+    InternalRefundRequest,
     InvoiceResponse,
     RefundRequest,
     RefundResponse,
+    RejectRefundRequest,
+    RejectRefundResponse,
 )
 from app.schemas.chat import ChatAcceptedResponse, ChatJobStatusResponse, ChatRequest
 from app.schemas.customer import (
@@ -72,7 +75,10 @@ __all__ = [
     "InvoiceResponse",
     "ApproveRefundRequest",
     "ApproveRefundResponse",
+    "RejectRefundRequest",
+    "RejectRefundResponse",
     "RefundRequest",
+    "InternalRefundRequest",
     "RefundResponse",
     "TicketCreate",
     "TicketStatusUpdate",

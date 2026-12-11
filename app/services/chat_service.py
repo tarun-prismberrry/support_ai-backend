@@ -38,6 +38,10 @@ class ChatNotFoundError(LookupError):
     """Raised when a target ticket or chat job does not exist in caller scope."""
 
 
+class ChatForbiddenError(PermissionError):
+    """Raised when caller is not authorized for the requested conversation channel/mode."""
+
+
 class ChatServiceUnavailableError(RuntimeError):
     """Raised when Redis Streams / PubSub infrastructure cannot be reached."""
 
@@ -117,9 +121,21 @@ async def enqueue_chat_job(
     payload: ChatRequest,
 ) -> ChatAcceptedResponse:
     """
-    Validate optional ticket binding, store job ownership metadata,
+    Validate mode authorization and optional ticket binding, store job ownership metadata,
     and push a context-enriched job (with zero raw JWTs) onto `stream:chat_jobs`.
     """
+    if payload.mode == "copilot":
+        is_authorized_staff = (
+            current_user.customer_id is None
+            and (
+                current_user.has_permission("ticket.read:org")
+                or current_user.has_permission("ticket.write:org")
+                or current_user.has_permission("*")
+            )
+        )
+        if not is_authorized_staff:
+            raise ChatForbiddenError("End customers are not authorized to use internal copilot mode")
+
     if payload.ticket_id is not None:
         await _validate_ticket_access(
             db,
@@ -134,6 +150,7 @@ async def enqueue_chat_job(
         "job_id": str(job_id),
         "thread_id": str(thread_id),
         "ticket_id": str(payload.ticket_id) if payload.ticket_id else None,
+        "mode": payload.mode,
         "message": payload.message,
         "context": {
             "user_id": str(current_user.user_id),
@@ -142,6 +159,7 @@ async def enqueue_chat_job(
             "role": current_user.role,
             "permissions": current_user.permissions,
             "authorized_kb_tiers": current_user.authorized_kb_tiers,
+            "mode": payload.mode,
         },
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
@@ -150,6 +168,7 @@ async def enqueue_chat_job(
         "org_id": str(current_user.org_id),
         "user_id": str(current_user.user_id),
         "thread_id": str(thread_id),
+        "mode": payload.mode,
     }
 
     try:
@@ -172,6 +191,7 @@ async def enqueue_chat_job(
     return ChatAcceptedResponse(
         job_id=job_id,
         thread_id=thread_id,
+        mode=payload.mode,
         stream_url=f"/api/v1/chat/{job_id}/stream",
     )
 
@@ -208,6 +228,7 @@ async def get_chat_job_status(
     """Return current status ('queued', 'done', or 'error') and terminal payload if finished."""
     meta = await verify_chat_job_access(job_id=job_id, current_user=current_user)
     thread_id = uuid.UUID(meta["thread_id"])
+    mode = meta.get("mode", "customer")
 
     try:
         redis_client = get_redis_client()
@@ -219,6 +240,7 @@ async def get_chat_job_status(
         return ChatJobStatusResponse(
             job_id=job_id,
             thread_id=thread_id,
+            mode=mode,
             status="queued",
             result=None,
         )
@@ -228,6 +250,7 @@ async def get_chat_job_status(
     return ChatJobStatusResponse(
         job_id=job_id,
         thread_id=thread_id,
+        mode=mode,
         status=status_val,
         result=event_data if isinstance(event_data, dict) else {"value": event_data},
     )

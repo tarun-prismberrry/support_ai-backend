@@ -648,7 +648,7 @@
           "Tickets"
         ],
         "summary": "Add Ticket Message",
-        "description": "Post a public message to a ticket conversation.",
+        "description": "Post a public message to a ticket conversation with strict server-derived sender_type.",
         "operationId": "add_ticket_message_api_v1_tickets__ticket_id__messages_post",
         "security": [
           {
@@ -951,7 +951,7 @@
           "Invoices & Billing"
         ],
         "summary": "Approve Refund",
-        "description": "HITL Pre-Approval: Issue a signed, single-use 15-minute HMAC token for refunds > $100.",
+        "description": "HITL Pre-Approval: Live-verified 'refund.approve' issues HMAC token and dispatches resume.",
         "operationId": "approve_refund_api_v1_invoices__invoice_id__approve_refund_post",
         "security": [
           {
@@ -1004,13 +1004,72 @@
         }
       }
     },
+    "/api/v1/invoices/{invoice_id}/reject-refund": {
+      "post": {
+        "tags": [
+          "Invoices & Billing"
+        ],
+        "summary": "Reject Refund",
+        "description": "HITL Rejection: Live-verified 'refund.approve' rejects refund and notifies Orchestrator.",
+        "operationId": "reject_refund_api_v1_invoices__invoice_id__reject_refund_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "invoice_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Invoice Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RejectRefundRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RejectRefundResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/invoices/{invoice_id}/refund": {
       "post": {
         "tags": [
           "Invoices & Billing"
         ],
         "summary": "Issue Refund",
-        "description": "Execute refund with idempotency replay, balance check, HITL HMAC verification, and audit log.",
+        "description": "Execute refund with live RBAC verification, idempotency, row lock, and HITL HMAC check.",
         "operationId": "issue_refund_api_v1_invoices__invoice_id__refund_post",
         "security": [
           {
@@ -1035,6 +1094,76 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/RefundRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefundResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/internal/invoices/{invoice_id}/refund": {
+      "post": {
+        "tags": [
+          "Internal Service Endpoints"
+        ],
+        "summary": "Internal Issue Refund",
+        "description": "Execute an MCP/Orchestrator-delegated refund after live PostgreSQL verification\nof actor active status, org membership, and current 'refund.issue' permission.",
+        "operationId": "internal_issue_refund_api_v1_internal_invoices__invoice_id__refund_post",
+        "parameters": [
+          {
+            "name": "invoice_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Invoice Id"
+            }
+          },
+          {
+            "name": "X-Internal-Service-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Internal-Service-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InternalRefundRequest"
               }
             }
           }
@@ -2581,6 +2710,100 @@
             ],
             "title": "Amount",
             "description": "Refund amount to approve"
+          },
+          "requested_by": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requested By",
+            "description": "Optional requester user_id for separation-of-duties validation"
+          },
+          "job_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Id",
+            "description": "Paused chat job UUID to resume"
+          },
+          "execution_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Execution Id",
+            "description": "Paused Orchestrator execution UUID"
+          },
+          "thread_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thread Id",
+            "description": "Conversation / thread UUID"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "customer",
+                  "copilot"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode",
+            "description": "Conversation channel of the paused Orchestrator execution"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 500,
+                "minLength": 3
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "idempotency_key": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128,
+                "minLength": 8
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idempotency Key"
           }
         },
         "type": "object",
@@ -2588,7 +2811,7 @@
           "amount"
         ],
         "title": "ApproveRefundRequest",
-        "description": "Payload to request an admin HITL refund pre-approval token."
+        "description": "Payload to request an admin HITL refund pre-approval token and optional Orchestrator resume."
       },
       "ApproveRefundResponse": {
         "properties": {
@@ -2608,6 +2831,23 @@
           "expires_at": {
             "type": "integer",
             "title": "Expires At"
+          },
+          "decision_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decision Id"
+          },
+          "resume_dispatched": {
+            "type": "boolean",
+            "title": "Resume Dispatched",
+            "default": false
           }
         },
         "type": "object",
@@ -2618,7 +2858,7 @@
           "expires_at"
         ],
         "title": "ApproveRefundResponse",
-        "description": "Signed HMAC approval token response."
+        "description": "Signed HMAC approval token response and resume dispatch status."
       },
       "AuditLogResponse": {
         "properties": {
@@ -2705,6 +2945,14 @@
             "format": "uuid",
             "title": "Thread Id"
           },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "customer",
+              "copilot"
+            ],
+            "title": "Mode"
+          },
           "stream_url": {
             "type": "string",
             "title": "Stream Url"
@@ -2714,10 +2962,11 @@
         "required": [
           "job_id",
           "thread_id",
+          "mode",
           "stream_url"
         ],
         "title": "ChatAcceptedResponse",
-        "description": "202 Accepted response returning job tracking IDs and SSE stream endpoint."
+        "description": "202 Accepted response returning job tracking IDs, channel mode, and SSE stream endpoint."
       },
       "ChatJobStatusResponse": {
         "properties": {
@@ -2730,6 +2979,14 @@
             "type": "string",
             "format": "uuid",
             "title": "Thread Id"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "customer",
+              "copilot"
+            ],
+            "title": "Mode"
           },
           "status": {
             "type": "string",
@@ -2757,6 +3014,7 @@
         "required": [
           "job_id",
           "thread_id",
+          "mode",
           "status"
         ],
         "title": "ChatJobStatusResponse",
@@ -2787,6 +3045,16 @@
               }
             ],
             "title": "Ticket Id"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "customer",
+              "copilot"
+            ],
+            "title": "Mode",
+            "description": "Conversation channel: 'customer' (user support) or 'copilot' (private staff copilot)",
+            "default": "customer"
           },
           "message": {
             "type": "string",
@@ -3104,6 +3372,71 @@
         },
         "type": "object",
         "title": "HTTPValidationError"
+      },
+      "InternalRefundRequest": {
+        "properties": {
+          "amount": {
+            "anyOf": [
+              {
+                "type": "number",
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "title": "Amount",
+            "description": "Refund amount to issue"
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 500,
+            "minLength": 3,
+            "title": "Reason",
+            "description": "Business justification for refund"
+          },
+          "idempotency_key": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 8,
+            "title": "Idempotency Key",
+            "description": "Unique client idempotency key to prevent double charging/refunding"
+          },
+          "approval_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Approval Token",
+            "description": "HMAC signed approval token (mandatory if amount > 100.00)"
+          },
+          "actor_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Actor Id",
+            "description": "Acting user UUID whose live permissions are verified"
+          },
+          "org_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Org Id",
+            "description": "Tenant organization UUID"
+          }
+        },
+        "type": "object",
+        "required": [
+          "amount",
+          "reason",
+          "idempotency_key",
+          "actor_id",
+          "org_id"
+        ],
+        "title": "InternalRefundRequest",
+        "description": "Internal service-to-service refund execution payload (verified live in PostgreSQL)."
       },
       "InvoiceResponse": {
         "properties": {
@@ -3776,6 +4109,143 @@
         "title": "RefundResponse",
         "description": "Result of a completed or idempotently replayed refund operation."
       },
+      "RejectRefundRequest": {
+        "properties": {
+          "amount": {
+            "anyOf": [
+              {
+                "type": "number",
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "title": "Amount",
+            "description": "Requested refund amount being rejected"
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 500,
+            "minLength": 3,
+            "title": "Reason",
+            "description": "Rejection reason"
+          },
+          "requested_by": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requested By",
+            "description": "Optional requester user_id"
+          },
+          "job_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Id",
+            "description": "Paused chat job UUID"
+          },
+          "execution_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Execution Id",
+            "description": "Paused Orchestrator execution UUID"
+          },
+          "thread_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thread Id",
+            "description": "Conversation / thread UUID"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "customer",
+                  "copilot"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode",
+            "description": "Conversation channel of the paused Orchestrator execution"
+          }
+        },
+        "type": "object",
+        "required": [
+          "amount",
+          "reason"
+        ],
+        "title": "RejectRefundRequest",
+        "description": "Payload to reject a paused HITL refund request and notify Orchestrator."
+      },
+      "RejectRefundResponse": {
+        "properties": {
+          "invoice_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Invoice Id"
+          },
+          "decision_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Decision Id"
+          },
+          "status": {
+            "type": "string",
+            "const": "rejected",
+            "title": "Status",
+            "default": "rejected"
+          },
+          "resume_dispatched": {
+            "type": "boolean",
+            "title": "Resume Dispatched",
+            "default": false
+          },
+          "audit_log_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Audit Log Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "invoice_id",
+          "decision_id",
+          "audit_log_id"
+        ],
+        "title": "RejectRefundResponse",
+        "description": "Confirmation of a recorded HITL refund rejection."
+      },
       "RoleCreate": {
         "properties": {
           "name": {
@@ -4013,7 +4483,7 @@
               }
             ],
             "title": "Sender Type",
-            "description": "Optional sender override ('customer', 'support_agent', 'ai_agent'). Auto-detected from auth token if omitted."
+            "description": "Deprecated: sender_type is strictly derived from the authenticated caller ('customer' or 'support_agent'). Mismatched spoofing values are rejected with 403."
           }
         },
         "type": "object",

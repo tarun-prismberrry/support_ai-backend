@@ -1,6 +1,7 @@
 """
 Invoices & HITL Refund API Routes.
 Thin HTTP adapter delegating billing, idempotency, and HITL logic to app.services.billing_service.
+All financial mutations bypass Redis user cache and enforce live PostgreSQL authorization.
 """
 
 from __future__ import annotations
@@ -12,7 +13,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.dependencies import UserContext, get_current_user, require_permission
+from app.core.dependencies import (
+    UserContext,
+    get_current_user,
+    require_permission_live,
+)
 from app.models.billing import Invoice
 from app.schemas.billing import (
     ApproveRefundRequest,
@@ -20,10 +25,13 @@ from app.schemas.billing import (
     InvoiceResponse,
     RefundRequest,
     RefundResponse,
+    RejectRefundRequest,
+    RejectRefundResponse,
 )
 from app.services import billing_service
 from app.services.billing_service import (
     BillingBadRequestError,
+    BillingConflictError,
     BillingForbiddenError,
     BillingNotFoundError,
 )
@@ -78,22 +86,54 @@ async def get_invoice_details(
 async def approve_refund(
     invoice_id: uuid.UUID,
     payload: ApproveRefundRequest,
-    current_user: UserContext = Depends(require_permission("refund.issue")),
+    current_user: UserContext = Depends(require_permission_live("refund.approve")),
     db: AsyncSession = Depends(get_db),
 ) -> ApproveRefundResponse:
-    """HITL Pre-Approval: Issue a signed, single-use 15-minute HMAC token for refunds > $100."""
+    """HITL Pre-Approval: Live-verified 'refund.approve' issues HMAC token and dispatches resume."""
     try:
         return await billing_service.approve_refund(
             db,
             org_id=current_user.org_id,
             approver_id=current_user.user_id,
             invoice_id=invoice_id,
-            amount=payload.amount,
+            payload=payload,
         )
     except BillingNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except BillingForbiddenError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except BillingConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except BillingBadRequestError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.post(
+    "/{invoice_id}/reject-refund",
+    response_model=RejectRefundResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def reject_refund(
+    invoice_id: uuid.UUID,
+    payload: RejectRefundRequest,
+    current_user: UserContext = Depends(require_permission_live("refund.approve")),
+    db: AsyncSession = Depends(get_db),
+) -> RejectRefundResponse:
+    """HITL Rejection: Live-verified 'refund.approve' rejects refund and notifies Orchestrator."""
+    try:
+        return await billing_service.reject_refund(
+            db,
+            org_id=current_user.org_id,
+            approver_id=current_user.user_id,
+            invoice_id=invoice_id,
+            payload=payload,
+        )
+    except BillingNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except BillingForbiddenError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except BillingConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
 
 @router.post(
@@ -104,10 +144,10 @@ async def approve_refund(
 async def issue_refund(
     invoice_id: uuid.UUID,
     payload: RefundRequest,
-    current_user: UserContext = Depends(require_permission("refund.issue")),
+    current_user: UserContext = Depends(require_permission_live("refund.issue")),
     db: AsyncSession = Depends(get_db),
 ) -> RefundResponse:
-    """Execute refund with idempotency replay, balance check, HITL HMAC verification, and audit log."""
+    """Execute refund with live RBAC verification, idempotency, row lock, and HITL HMAC check."""
     try:
         return await billing_service.issue_refund(
             db,
@@ -115,13 +155,14 @@ async def issue_refund(
             actor_id=current_user.user_id,
             invoice_id=invoice_id,
             payload=payload,
+            actor_is_super_admin="*" in current_user.permissions,
         )
     except BillingNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except BillingForbiddenError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except BillingBadRequestError as exc:
-        detail: str | dict[str, str] = (
-            {"code": exc.code, "message": str(exc)} if exc.code != "BAD_REQUEST" else str(exc)
-        )
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail) from exc
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": exc.code, "message": str(exc)},
+        ) from exc

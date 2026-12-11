@@ -67,14 +67,10 @@ def resolve_kb_tiers(permissions: list[str]) -> list[str]:
 security_scheme = HTTPBearer(auto_error=False)
 
 
-async def get_current_user(
-    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security_scheme),
-    db: AsyncSession = Depends(get_db),
-) -> UserContext:
-    """
-    Extract and decode Lean JWT access token, query database for active user and role,
-    set PostgreSQL Row-Level Security tenant context, and return UserContext.
-    """
+def _extract_user_uuid_from_credentials(
+    credentials: Optional[HTTPAuthorizationCredentials],
+) -> uuid.UUID:
+    """Decode Bearer JWT and return validated user UUID."""
     if not credentials or not credentials.credentials:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -82,9 +78,8 @@ async def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    token = credentials.credentials
     try:
-        payload = decode_access_token(token)
+        payload = decode_access_token(credentials.credentials)
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -92,7 +87,6 @@ async def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         ) from exc
 
-    # In Lean JWT (CONTRACTS.md), user_id is in "user_id" or "sub"
     raw_user_id = payload.get("user_id") or payload.get("sub")
     if not raw_user_id:
         raise HTTPException(
@@ -102,7 +96,7 @@ async def get_current_user(
         )
 
     try:
-        user_uuid = uuid.UUID(str(raw_user_id))
+        return uuid.UUID(str(raw_user_id))
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -110,24 +104,17 @@ async def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         ) from exc
 
-    # 1. Cache-Aside Check in Redis (<0.5ms fast path)
-    redis_key = f"cache:user:{user_uuid}"
-    try:
-        redis_client = get_redis_client()
-        cached_data = await redis_client.get(redis_key)
-        if cached_data:
-            user_data = json.loads(
-                cached_data.decode("utf-8") if isinstance(cached_data, bytes) else cached_data
-            )
-            user_context = UserContext.model_validate(user_data)
-            # Crucial: Apply PostgreSQL RLS tenant context for this request's DB transaction
-            await set_db_tenant_context(db, user_context.org_id)
-            return user_context
-    except Exception:
-        # Graceful degradation: If Redis is unavailable, fall back to DB lookup seamlessly
-        pass
 
-    # 2. Cache Miss: Phase 1 - Resolve User identity & org_id ('users' has no RLS)
+async def resolve_live_user_by_id(
+    db: AsyncSession,
+    *,
+    user_uuid: uuid.UUID,
+    expected_org_id: Optional[uuid.UUID] = None,
+) -> UserContext:
+    """
+    Resolve active User, Role permissions, and Customer profile directly from PostgreSQL
+    (bypassing Redis cache) and bind transaction-scoped RLS tenant context.
+    """
     user_stmt = select(User).where(User.id == user_uuid)
     user = (await db.execute(user_stmt)).scalar_one_or_none()
 
@@ -138,6 +125,12 @@ async def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    if expected_org_id is not None and user.org_id != expected_org_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Actor does not belong to target organization",
+        )
+
     if not user.is_active:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -145,11 +138,8 @@ async def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    # Set PostgreSQL Row-Level Security (RLS) tenant context BEFORE querying
-    # tenant-scoped tables (roles, role_permissions, customers)
     await set_db_tenant_context(db, user.org_id)
 
-    # Phase 2 - Load tenant-scoped Role/Permissions and Customer profile under RLS
     role_stmt = (
         select(Role)
         .options(selectinload(Role.permissions))
@@ -170,7 +160,7 @@ async def get_current_user(
         [p.slug for p in role.permissions] if role.permissions else []
     )
 
-    user_context = UserContext(
+    return UserContext(
         id=user.id,
         user_id=user.id,
         email=user.email,
@@ -181,6 +171,35 @@ async def get_current_user(
         permissions=permissions,
         authorized_kb_tiers=resolve_kb_tiers(permissions),
     )
+
+
+async def get_current_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security_scheme),
+    db: AsyncSession = Depends(get_db),
+) -> UserContext:
+    """
+    Extract and decode Lean JWT access token, check Redis session cache,
+    fall back to DB on cache miss, set PostgreSQL RLS context, and return UserContext.
+    """
+    user_uuid = _extract_user_uuid_from_credentials(credentials)
+
+    # 1. Cache-Aside Check in Redis (<0.5ms fast path)
+    redis_key = f"cache:user:{user_uuid}"
+    try:
+        redis_client = get_redis_client()
+        cached_data = await redis_client.get(redis_key)
+        if cached_data:
+            user_data = json.loads(
+                cached_data.decode("utf-8") if isinstance(cached_data, bytes) else cached_data
+            )
+            user_context = UserContext.model_validate(user_data)
+            await set_db_tenant_context(db, user_context.org_id)
+            return user_context
+    except Exception:
+        pass
+
+    # 2. Cache Miss: resolve live from PostgreSQL
+    user_context = await resolve_live_user_by_id(db, user_uuid=user_uuid)
 
     # 3. Populate Redis Cache with TTL (Look-Aside write)
     try:
@@ -194,6 +213,18 @@ async def get_current_user(
         pass
 
     return user_context
+
+
+async def get_current_user_live(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security_scheme),
+    db: AsyncSession = Depends(get_db),
+) -> UserContext:
+    """
+    Always verify user active status and RBAC permissions directly against PostgreSQL,
+    bypassing Redis cache. Required for high-risk financial mutations and HITL approvals.
+    """
+    user_uuid = _extract_user_uuid_from_credentials(credentials)
+    return await resolve_live_user_by_id(db, user_uuid=user_uuid)
 
 
 async def invalidate_user_cache(user_id: uuid.UUID | str) -> None:
@@ -224,3 +255,21 @@ def require_permission(required_permission: str):
         return current_user
 
     return permission_checker
+
+
+def require_permission_live(required_permission: str):
+    """
+    Live-DB dependency factory bypassing Redis cache for financial/HITL endpoints.
+    Ensures revoked permissions or deactivated users are blocked immediately.
+    """
+    async def live_permission_checker(
+        current_user: UserContext = Depends(get_current_user_live),
+    ) -> UserContext:
+        if not current_user.has_permission(required_permission):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Permission denied: missing required permission '{required_permission}'",
+            )
+        return current_user
+
+    return live_permission_checker

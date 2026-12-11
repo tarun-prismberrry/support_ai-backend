@@ -172,14 +172,14 @@ async def test_ticket_status_matrix_and_customer_id_spoofing(
             )
         ).status_code == 200
 
-        # Charlie cannot close another Org A customer's resolved ticket (403) or Org B ticket (404)
+        # Charlie cannot close another Org A customer's resolved ticket (404) or Org B ticket (404)
         assert (
             await client.patch(
                 f"/tickets/{other_ticket_id}/status",
                 json={"status": "closed"},
                 headers=charlie_headers,
             )
-        ).status_code == 403
+        ).status_code == 404
 
         assert (
             await client.patch(

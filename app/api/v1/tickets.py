@@ -178,10 +178,18 @@ async def update_ticket_status(
     is_staff = current_user.has_permission("ticket.status:update") or current_user.has_permission("*")
 
     if not is_staff:
-        # Customer rule from CONTRACTS.md Section 6.4:
-        # Allowed ONLY if updating own ticket from resolved -> closed
-        is_own_ticket = (ticket.customer_id == current_user.customer_id)
-        if not (is_own_ticket and ticket.status == "resolved" and target_status == "closed"):
+        # Customer rule from CONTRACTS.md: hide other customers' tickets with 404,
+        # and allow closing own resolved tickets only (403 on other transitions).
+        is_own_ticket = (
+            current_user.customer_id is not None
+            and ticket.customer_id == current_user.customer_id
+        )
+        if not is_own_ticket:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Ticket not found",
+            )
+        if not (ticket.status == "resolved" and target_status == "closed"):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Customers can only close resolved tickets",
@@ -230,16 +238,34 @@ async def add_ticket_message(
     current_user: UserContext = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> TicketMessage:
-    """Post a public message to a ticket conversation."""
+    """Post a public message to a ticket conversation with strict server-derived sender_type."""
     ticket = await get_ticket_details(ticket_id=ticket_id, current_user=current_user, db=db)
 
-    # Determine sender type
-    if payload.sender_type:
-        sender_type = payload.sender_type.lower()
-    elif current_user.customer_id:
+    # Derive sender_type strictly from authenticated context; reject spoofing attempts
+    if current_user.customer_id is not None:
+        if not current_user.has_permission("ticket.write:own"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Permission denied: missing required permission 'ticket.write:own'",
+            )
+        if payload.sender_type and payload.sender_type.strip().lower() != "customer":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Customers cannot spoof staff, AI, or system sender types",
+            )
         sender_type = "customer"
-    else:
+    elif current_user.has_permission("ticket.write:org"):
+        if payload.sender_type and payload.sender_type.strip().lower() != "support_agent":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Staff callers cannot spoof AI, system, or customer sender types",
+            )
         sender_type = "support_agent"
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Permission denied: missing required permission 'ticket.write:org'",
+        )
 
     message = TicketMessage(
         org_id=current_user.org_id,
@@ -250,8 +276,8 @@ async def add_ticket_message(
     )
     db.add(message)
 
-    # Update first response timestamp if staff reply
-    if sender_type in {"support_agent", "ai_agent"} and not ticket.first_response_at:
+    # Update first response timestamp ONLY for legitimate authenticated staff replies
+    if sender_type == "support_agent" and not ticket.first_response_at:
         ticket.first_response_at = datetime.now(timezone.utc)
 
     await db.commit()

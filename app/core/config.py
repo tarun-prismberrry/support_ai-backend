@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     REDIS_URL: str = "redis://localhost:6379/0"
     USER_CACHE_TTL_SECONDS: int = 300  # 5-minute cache TTL for user sessions (Cache-Aside)
 
+    # Internal Service-to-Service Authentication & Orchestrator HITL Callback
+    INTERNAL_SERVICE_KEY: str = "dev-internal-service-key-change-in-production"
+    ORCHESTRATOR_INTERNAL_URL: Optional[str] = None
+
     # Pydantic v2 Settings Configuration
     model_config = SettingsConfigDict(
         env_file=".env",

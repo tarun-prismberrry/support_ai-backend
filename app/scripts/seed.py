@@ -164,6 +164,7 @@ async def seed_database() -> None:
             ("ticket.note:read", "Read Private Staff Notes", "tickets", "Read internal whispers on tickets"),
             ("ticket.note:write", "Write Private Staff Notes", "tickets", "Create internal whispers on tickets"),
             ("refund.issue", "Issue Invoices / Refunds", "billing", "Execute financial refunds and invoice management"),
+            ("refund.approve", "Approve High-Risk Refunds", "billing", "Approve or reject HITL refunds above threshold"),
             ("kb.read:public", "Read Public KB", "kb", "Access tier for public knowledge base articles"),
             ("kb.read:internal_staff", "Read Internal Staff KB", "kb", "Access tier for internal staff knowledge base articles"),
             ("kb.read:admin_only", "Read Admin KB", "kb", "Access tier for administrative knowledge base articles"),

@@ -1,7 +1,8 @@
 """
 Billing, Invoices & HITL Refund Service Layer.
 Encapsulates tenant-isolated invoice queries, Redis/PostgreSQL idempotency checks,
-cryptographic HMAC-SHA256 HITL approval signing/verification, and atomic refund execution.
+cryptographic HMAC-SHA256 HITL approval signing/verification, separation of duties,
+single-use Orchestrator resume dispatch, and atomic refund execution.
 """
 
 from __future__ import annotations
@@ -11,10 +12,12 @@ import hmac
 import json
 import time
 import uuid
+from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Optional
+from typing import Any, Optional
 
-from sqlalchemy import select
+import httpx
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import record_audit_log
@@ -24,15 +27,20 @@ from app.models.audit import AuditLog
 from app.models.billing import Invoice
 from app.models.user import Customer
 from app.schemas.billing import (
+    ApproveRefundRequest,
     ApproveRefundResponse,
     RefundRequest,
     RefundResponse,
+    RejectRefundRequest,
+    RejectRefundResponse,
 )
 
 settings = get_settings()
 HITL_APPROVAL_THRESHOLD = Decimal("100.00")
 HITL_APPROVAL_TTL_SECONDS = 900
 IDEMPOTENCY_CACHE_TTL_SECONDS = 86400
+HITL_DECISIONS_STREAM = "stream:hitl_decisions"
+HITL_DECISION_LOCK_PREFIX = "hitl:decision:"
 
 
 class BillingNotFoundError(LookupError):
@@ -40,7 +48,11 @@ class BillingNotFoundError(LookupError):
 
 
 class BillingForbiddenError(PermissionError):
-    """Raised when HITL approval token verification fails or is replayed."""
+    """Raised when HITL approval token verification or separation of duties fails."""
+
+
+class BillingConflictError(RuntimeError):
+    """Raised when a single-use HITL decision is replayed for the same execution/job."""
 
 
 class BillingBadRequestError(ValueError):
@@ -57,6 +69,7 @@ def _is_billing_staff(permissions: list[str]) -> bool:
         "*" in permissions
         or "ticket.read:org" in permissions
         or "refund.issue" in permissions
+        or "refund.approve" in permissions
     )
 
 
@@ -98,8 +111,10 @@ async def _verify_and_check_approval_token(
     invoice_id: uuid.UUID,
     amount: Decimal,
     org_id: uuid.UUID,
+    actor_id: uuid.UUID,
+    actor_is_super_admin: bool,
 ) -> str:
-    """Validate HITL approval token format, expiry, HMAC signature, and single-use consumption."""
+    """Validate HITL approval token format, expiry, HMAC, separation of duties, and single-use."""
     parts = approval_token.split(".")
     if len(parts) != 3:
         raise BillingForbiddenError("Invalid approval token format")
@@ -123,6 +138,11 @@ async def _verify_and_check_approval_token(
     )
     if not hmac.compare_digest(signature, expected_sig):
         raise BillingForbiddenError("Invalid or tampered approval token signature")
+
+    if approver_uuid == actor_id and not actor_is_super_admin:
+        raise BillingForbiddenError(
+            "Separation of duties: refund executor cannot self-approve a high-risk refund"
+        )
 
     consumed_stmt = select(AuditLog.id).where(
         AuditLog.org_id == org_id,
@@ -161,7 +181,7 @@ async def _find_idempotent_refund(
                 message="Refund operation previously processed (idempotent replay from cache)",
             )
     except Exception:
-        pass  # Non-blocking; fall through to durable DB idempotency check
+        pass
 
     existing_stmt = select(AuditLog).where(
         AuditLog.org_id == org_id,
@@ -183,6 +203,83 @@ async def _find_idempotent_refund(
         audit_log_id=existing_audit.id,
         message="Refund operation previously processed (idempotent replay)",
     )
+
+
+async def _ensure_single_use_hitl_decision(
+    db: AsyncSession,
+    *,
+    org_id: uuid.UUID,
+    decision_id: uuid.UUID,
+    job_id: Optional[uuid.UUID],
+    execution_id: Optional[uuid.UUID],
+) -> None:
+    """Ensure a paused job_id or execution_id receives at most one HITL decision."""
+    filters = []
+    if execution_id is not None:
+        filters.append(AuditLog.details["execution_id"].astext == str(execution_id))
+    if job_id is not None:
+        filters.append(AuditLog.details["job_id"].astext == str(job_id))
+    if not filters:
+        return
+
+    existing_stmt = select(AuditLog.id).where(
+        AuditLog.org_id == org_id,
+        AuditLog.action.in_(["refund.approve", "refund.reject"]),
+        or_(*filters),
+    )
+    if (await db.execute(existing_stmt)).scalar_one_or_none():
+        raise BillingConflictError("HITL decision already recorded for this paused execution")
+
+    scope_id = execution_id or job_id
+    try:
+        redis_client = get_redis_client()
+        claimed = await redis_client.set(
+            f"{HITL_DECISION_LOCK_PREFIX}{org_id}:{scope_id}",
+            str(decision_id),
+            nx=True,
+            ex=IDEMPOTENCY_CACHE_TTL_SECONDS,
+        )
+        if not claimed:
+            raise BillingConflictError("HITL decision already recorded for this paused execution")
+    except BillingConflictError:
+        raise
+    except Exception:
+        pass
+
+
+async def _dispatch_hitl_decision(payload: dict[str, Any]) -> bool:
+    """
+    Deliver a committed HITL decision to the Orchestrator via Redis Stream
+    (`stream:hitl_decisions`) and optional authenticated HTTP callback.
+    """
+    dispatched = False
+    try:
+        redis_client = get_redis_client()
+        await redis_client.xadd(
+            HITL_DECISIONS_STREAM,
+            {"payload": json.dumps(payload)},
+            maxlen=10000,
+            approximate=True,
+        )
+        dispatched = True
+    except Exception:
+        pass
+
+    if settings.ORCHESTRATOR_INTERNAL_URL:
+        callback_url = f"{settings.ORCHESTRATOR_INTERNAL_URL.rstrip('/')}/internal/hitl/decision"
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.post(
+                    callback_url,
+                    json=payload,
+                    headers={"X-Internal-Service-Key": settings.INTERNAL_SERVICE_KEY},
+                )
+                if resp.status_code < 300:
+                    dispatched = True
+        except Exception:
+            pass
+
+    return dispatched
 
 
 async def list_invoices(
@@ -242,29 +339,69 @@ async def approve_refund(
     org_id: uuid.UUID,
     approver_id: uuid.UUID,
     invoice_id: uuid.UUID,
-    amount: Decimal,
+    payload: ApproveRefundRequest,
 ) -> ApproveRefundResponse:
-    """Issue a signed single-use 15-minute HMAC approval token for refunds > $100."""
+    """
+    Issue a signed single-use 15-minute HMAC approval token for refunds > $100,
+    enforce separation of duties, and dispatch resume decision if Orchestrator IDs are attached.
+    """
+    if payload.requested_by is not None and payload.requested_by == approver_id:
+        raise BillingForbiddenError(
+            "Separation of duties: approver cannot approve their own refund request"
+        )
+
     stmt = select(Invoice).where(Invoice.id == invoice_id, Invoice.org_id == org_id)
     invoice = (await db.execute(stmt)).scalar_one_or_none()
     if not invoice:
         raise BillingNotFoundError("Invoice not found")
 
     remaining_balance = invoice.amount - invoice.refunded_amount
-    if amount > remaining_balance:
+    if payload.amount > remaining_balance:
         raise BillingBadRequestError(
-            f"Approval amount {amount} exceeds remaining balance {remaining_balance}"
+            f"Approval amount {payload.amount} exceeds remaining balance {remaining_balance}"
+        )
+
+    has_orchestrator_ctx = any(
+        v is not None for v in (payload.job_id, payload.execution_id, payload.thread_id)
+    )
+    decision_id = uuid.uuid4() if has_orchestrator_ctx else None
+
+    if decision_id is not None:
+        await _ensure_single_use_hitl_decision(
+            db,
+            org_id=org_id,
+            decision_id=decision_id,
+            job_id=payload.job_id,
+            execution_id=payload.execution_id,
         )
 
     expires_at = int(time.time()) + HITL_APPROVAL_TTL_SECONDS
     signature = _sign_hitl_payload(
         invoice_id=invoice.id,
-        amount=amount,
+        amount=payload.amount,
         org_id=org_id,
         approver_id=approver_id,
         expires_at=expires_at,
     )
     approval_token = f"{expires_at}.{approver_id}.{signature}"
+
+    audit_details: dict[str, Any] = {
+        "amount": str(payload.amount),
+        "expires_at": expires_at,
+        "approval_signature": signature,
+    }
+    if payload.requested_by:
+        audit_details["requested_by"] = str(payload.requested_by)
+    if decision_id:
+        audit_details["decision_id"] = str(decision_id)
+    if payload.job_id:
+        audit_details["job_id"] = str(payload.job_id)
+    if payload.execution_id:
+        audit_details["execution_id"] = str(payload.execution_id)
+    if payload.thread_id:
+        audit_details["thread_id"] = str(payload.thread_id)
+    if payload.mode:
+        audit_details["mode"] = payload.mode
 
     record_audit_log(
         db,
@@ -273,19 +410,122 @@ async def approve_refund(
         action="refund.approve",
         resource_type="invoices",
         resource_id=invoice.id,
+        details=audit_details,
+    )
+    # Persist Backend approval BEFORE dispatching resume to Orchestrator
+    await db.commit()
+
+    resume_dispatched = False
+    if decision_id is not None:
+        resume_dispatched = await _dispatch_hitl_decision(
+            {
+                "decision_id": str(decision_id),
+                "decision": "approved",
+                "invoice_id": str(invoice.id),
+                "amount": str(payload.amount),
+                "org_id": str(org_id),
+                "approver_id": str(approver_id),
+                "approval_token": approval_token,
+                "reason": payload.reason,
+                "idempotency_key": payload.idempotency_key,
+                "job_id": str(payload.job_id) if payload.job_id else None,
+                "execution_id": str(payload.execution_id) if payload.execution_id else None,
+                "thread_id": str(payload.thread_id) if payload.thread_id else None,
+                "mode": payload.mode,
+                "decided_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+
+    return ApproveRefundResponse(
+        invoice_id=invoice.id,
+        amount=payload.amount,
+        approval_token=approval_token,
+        expires_at=expires_at,
+        decision_id=decision_id,
+        resume_dispatched=resume_dispatched,
+    )
+
+
+async def reject_refund(
+    db: AsyncSession,
+    *,
+    org_id: uuid.UUID,
+    approver_id: uuid.UUID,
+    invoice_id: uuid.UUID,
+    payload: RejectRefundRequest,
+) -> RejectRefundResponse:
+    """
+    Record an explicit HITL refund rejection without mutating the invoice,
+    and dispatch single-use rejection decision to Orchestrator.
+    """
+    if payload.requested_by is not None and payload.requested_by == approver_id:
+        raise BillingForbiddenError(
+            "Separation of duties: approver cannot decide their own refund request"
+        )
+
+    stmt = select(Invoice).where(Invoice.id == invoice_id, Invoice.org_id == org_id)
+    invoice = (await db.execute(stmt)).scalar_one_or_none()
+    if not invoice:
+        raise BillingNotFoundError("Invoice not found")
+
+    decision_id = uuid.uuid4()
+    await _ensure_single_use_hitl_decision(
+        db,
+        org_id=org_id,
+        decision_id=decision_id,
+        job_id=payload.job_id,
+        execution_id=payload.execution_id,
+    )
+
+    audit_entry = record_audit_log(
+        db,
+        org_id=org_id,
+        actor_id=approver_id,
+        action="refund.reject",
+        resource_type="invoices",
+        resource_id=invoice.id,
         details={
-            "amount": str(amount),
-            "expires_at": expires_at,
-            "approval_signature": signature,
+            "decision_id": str(decision_id),
+            "amount": str(payload.amount),
+            "reason": payload.reason,
+            "requested_by": str(payload.requested_by) if payload.requested_by else None,
+            "job_id": str(payload.job_id) if payload.job_id else None,
+            "execution_id": str(payload.execution_id) if payload.execution_id else None,
+            "thread_id": str(payload.thread_id) if payload.thread_id else None,
+            "mode": payload.mode,
         },
     )
     await db.commit()
 
-    return ApproveRefundResponse(
+    has_orchestrator_ctx = any(
+        v is not None for v in (payload.job_id, payload.execution_id, payload.thread_id)
+    )
+    resume_dispatched = False
+    if has_orchestrator_ctx:
+        resume_dispatched = await _dispatch_hitl_decision(
+            {
+                "decision_id": str(decision_id),
+                "decision": "rejected",
+                "invoice_id": str(invoice.id),
+                "amount": str(payload.amount),
+                "org_id": str(org_id),
+                "approver_id": str(approver_id),
+                "approval_token": None,
+                "reason": payload.reason,
+                "job_id": str(payload.job_id) if payload.job_id else None,
+                "execution_id": str(payload.execution_id) if payload.execution_id else None,
+                "thread_id": str(payload.thread_id) if payload.thread_id else None,
+                "mode": payload.mode,
+                "decided_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+
+    return RejectRefundResponse(
         invoice_id=invoice.id,
-        amount=amount,
-        approval_token=approval_token,
-        expires_at=expires_at,
+        decision_id=decision_id,
+        status="rejected",
+        resume_dispatched=resume_dispatched,
+        audit_log_id=audit_entry.id,
     )
 
 
@@ -296,10 +536,11 @@ async def issue_refund(
     actor_id: uuid.UUID,
     invoice_id: uuid.UUID,
     payload: RefundRequest,
+    actor_is_super_admin: bool = False,
 ) -> RefundResponse:
     """
     Execute a refund with idempotency, row locking (SELECT ... FOR UPDATE),
-    balance checks, HITL HMAC verification (> $100), and atomic audit logging.
+    balance checks, HITL HMAC verification (> $100), separation of duties, and audit logging.
     """
     replayed = await _find_idempotent_refund(
         db,
@@ -341,6 +582,8 @@ async def issue_refund(
             invoice_id=invoice.id,
             amount=payload.amount,
             org_id=org_id,
+            actor_id=actor_id,
+            actor_is_super_admin=actor_is_super_admin,
         )
 
     invoice.refunded_amount += payload.amount

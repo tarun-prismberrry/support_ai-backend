@@ -1,6 +1,6 @@
 """
-Pydantic Schemas for Invoices, HITL Refund Pre-Approvals, and Refund Executions.
-Enforces Decimal financial precision and CONTRACTS.md Section 6 specifications.
+Pydantic Schemas for Invoices, HITL Refund Pre-Approvals/Rejections, and Refund Executions.
+Enforces Decimal financial precision and CONTRACTS.md v4.1 specifications.
 """
 
 from __future__ import annotations
@@ -8,7 +8,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 from decimal import Decimal
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -32,18 +32,58 @@ class InvoiceResponse(BaseModel):
 
 
 class ApproveRefundRequest(BaseModel):
-    """Payload to request an admin HITL refund pre-approval token."""
+    """Payload to request an admin HITL refund pre-approval token and optional Orchestrator resume."""
 
     amount: Decimal = Field(..., gt=Decimal("0.00"), description="Refund amount to approve")
+    requested_by: Optional[uuid.UUID] = Field(
+        None,
+        description="Optional requester user_id for separation-of-duties validation",
+    )
+    job_id: Optional[uuid.UUID] = Field(None, description="Paused chat job UUID to resume")
+    execution_id: Optional[uuid.UUID] = Field(None, description="Paused Orchestrator execution UUID")
+    thread_id: Optional[uuid.UUID] = Field(None, description="Conversation / thread UUID")
+    mode: Optional[Literal["customer", "copilot"]] = Field(
+        None,
+        description="Conversation channel of the paused Orchestrator execution",
+    )
+    reason: Optional[str] = Field(None, min_length=3, max_length=500)
+    idempotency_key: Optional[str] = Field(None, min_length=8, max_length=128)
 
 
 class ApproveRefundResponse(BaseModel):
-    """Signed HMAC approval token response."""
+    """Signed HMAC approval token response and resume dispatch status."""
 
     invoice_id: uuid.UUID
     amount: Decimal
     approval_token: str
     expires_at: int
+    decision_id: Optional[uuid.UUID] = None
+    resume_dispatched: bool = False
+
+
+class RejectRefundRequest(BaseModel):
+    """Payload to reject a paused HITL refund request and notify Orchestrator."""
+
+    amount: Decimal = Field(..., gt=Decimal("0.00"), description="Requested refund amount being rejected")
+    reason: str = Field(..., min_length=3, max_length=500, description="Rejection reason")
+    requested_by: Optional[uuid.UUID] = Field(None, description="Optional requester user_id")
+    job_id: Optional[uuid.UUID] = Field(None, description="Paused chat job UUID")
+    execution_id: Optional[uuid.UUID] = Field(None, description="Paused Orchestrator execution UUID")
+    thread_id: Optional[uuid.UUID] = Field(None, description="Conversation / thread UUID")
+    mode: Optional[Literal["customer", "copilot"]] = Field(
+        None,
+        description="Conversation channel of the paused Orchestrator execution",
+    )
+
+
+class RejectRefundResponse(BaseModel):
+    """Confirmation of a recorded HITL refund rejection."""
+
+    invoice_id: uuid.UUID
+    decision_id: uuid.UUID
+    status: Literal["rejected"] = "rejected"
+    resume_dispatched: bool = False
+    audit_log_id: uuid.UUID
 
 
 class RefundRequest(BaseModel):
@@ -61,6 +101,13 @@ class RefundRequest(BaseModel):
         None,
         description="HMAC signed approval token (mandatory if amount > 100.00)",
     )
+
+
+class InternalRefundRequest(RefundRequest):
+    """Internal service-to-service refund execution payload (verified live in PostgreSQL)."""
+
+    actor_id: uuid.UUID = Field(..., description="Acting user UUID whose live permissions are verified")
+    org_id: uuid.UUID = Field(..., description="Tenant organization UUID")
 
 
 class RefundResponse(BaseModel):

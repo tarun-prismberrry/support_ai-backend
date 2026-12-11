@@ -149,3 +149,61 @@ async def test_ticket_dialogue_message_history(client: AsyncClient, charlie_head
     msg = new_msg_resp.json()
     assert msg["sender_type"] == "customer"
     assert "refund has been processed" in msg["body"]
+
+
+@pytest.mark.asyncio
+async def test_ticket_message_blocks_sender_type_spoofing_and_protects_first_response(
+    client: AsyncClient,
+    charlie_headers: dict[str, str],
+    bob_headers: dict[str, str],
+) -> None:
+    """Customers cannot spoof support_agent/ai_agent/system; only verified staff sets first_response_at."""
+    create_resp = await client.post(
+        "/api/v1/tickets",
+        json={
+            "title": "Spoof protection ticket",
+            "description": "Testing server-derived sender_type enforcement",
+            "category": "Technical",
+            "priority": "medium",
+        },
+        headers=charlie_headers,
+    )
+    assert create_resp.status_code == 201
+    ticket_id = create_resp.json()["id"]
+    assert create_resp.json()["first_response_at"] is None
+
+    try:
+        for spoofed in ("support_agent", "ai_agent", "system"):
+            spoof_resp = await client.post(
+                f"/api/v1/tickets/{ticket_id}/messages",
+                json={"body": "Fake staff reply", "sender_type": spoofed},
+                headers=charlie_headers,
+            )
+            assert spoof_resp.status_code == 403
+
+        # Legitimate customer message keeps first_response_at as None
+        cust_msg = await client.post(
+            f"/api/v1/tickets/{ticket_id}/messages",
+            json={"body": "Genuine customer follow-up"},
+            headers=charlie_headers,
+        )
+        assert cust_msg.status_code == 201
+        assert cust_msg.json()["sender_type"] == "customer"
+        ticket_after_cust = (await client.get(f"/api/v1/tickets/{ticket_id}", headers=charlie_headers)).json()
+        assert ticket_after_cust["first_response_at"] is None
+
+        # Legitimate staff message derives support_agent and stamps first_response_at
+        staff_msg = await client.post(
+            f"/api/v1/tickets/{ticket_id}/messages",
+            json={"body": "Verified agent response"},
+            headers=bob_headers,
+        )
+        assert staff_msg.status_code == 201
+        assert staff_msg.json()["sender_type"] == "support_agent"
+        ticket_after_staff = (await client.get(f"/api/v1/tickets/{ticket_id}", headers=bob_headers)).json()
+        assert ticket_after_staff["first_response_at"] is not None
+    finally:
+        async with async_session_factory() as db:
+            await set_db_tenant_context(db, ORG_A_ID)
+            await db.execute(delete(Ticket).where(Ticket.id == uuid.UUID(ticket_id), Ticket.org_id == ORG_A_ID))
+            await db.commit()
