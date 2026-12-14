@@ -23,6 +23,7 @@ from app.schemas.billing import InternalRefundRequest, RefundRequest, RefundResp
 from app.services import billing_service
 from app.services.billing_service import (
     BillingBadRequestError,
+    BillingConflictError,
     BillingForbiddenError,
     BillingNotFoundError,
 )
@@ -105,8 +106,11 @@ async def verify_internal_service_signature(
             )
     except HTTPException:
         raise
-    except Exception:
-        pass
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Internal replay protection unavailable",
+        ) from exc
 
     return service_id
 
@@ -156,6 +160,8 @@ async def internal_issue_refund(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except BillingForbiddenError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except BillingConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except BillingBadRequestError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

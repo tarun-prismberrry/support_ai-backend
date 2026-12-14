@@ -6,6 +6,7 @@ Validated at startup using Pydantic Settings (PEP 621 / Pydantic v2).
 from functools import lru_cache
 from typing import Literal, Optional
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -22,8 +23,8 @@ class Settings(BaseSettings):
     # Sync/admin driver for Alembic database migrations and seeding
     DATABASE_URL_SYNC: str = "postgresql+psycopg://postgres:postgres@localhost:5432/support_ai_db"
     DATABASE_ADMIN_URL: Optional[str] = None
-    DB_POOL_SIZE: int = 10
-    DB_MAX_OVERFLOW: int = 20
+    DB_POOL_SIZE: int = 5
+    DB_MAX_OVERFLOW: int = 5
 
     # JWT Authentication & Cryptographic Parameters
     JWT_SECRET_KEY: str = "dev-secret-key-change-in-production-min-32-chars"
@@ -47,6 +48,18 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",  # Ignore extra environment variables not defined here
     )
+
+    @model_validator(mode="after")
+    def validate_production_secrets(self) -> "Settings":
+        """Reject empty, short, or placeholder dev secrets when ENVIRONMENT == 'production'."""
+        if self.ENVIRONMENT == "production":
+            for field_name in ("JWT_SECRET_KEY", "INTERNAL_SERVICE_KEY"):
+                val = (getattr(self, field_name) or "").strip()
+                if not val or len(val) < 32 or val.startswith("dev-"):
+                    raise ValueError(
+                        f"{field_name} must be a non-default secret of at least 32 characters in production"
+                    )
+        return self
 
     @property
     def migration_database_url(self) -> str:

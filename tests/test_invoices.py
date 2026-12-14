@@ -5,6 +5,7 @@ Tests invoice queries, approval tokens, HMAC verification, balance checks, and i
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 import uuid
@@ -12,8 +13,10 @@ from decimal import Decimal
 
 import pytest
 from httpx import AsyncClient
+from pydantic import ValidationError
 from sqlalchemy import select
 
+from app.core.config import Settings
 from app.core.database import async_session_factory, set_db_tenant_context
 from app.core.redis import get_redis_client
 from app.core.security import sign_internal_headers
@@ -21,7 +24,7 @@ from app.models.billing import Invoice
 from app.models.tenant import Role, RolePermission
 from app.models.user import User
 from app.services.billing_service import HITL_DECISIONS_STREAM
-from tests.conftest import ALICE_USER_ID, BOB_USER_ID, ORG_A_ID, _mint_headers
+from tests.conftest import ALICE_USER_ID, BOB_USER_ID, ORG_A_ID, ORG_B_ID, _mint_headers
 
 # Charlie's flagship $250 invoice ID from seed.py
 CHARLIE_INVOICE_ID = uuid.uuid5(uuid.NAMESPACE_DNS, "invoice-charlie-refund-target")
@@ -433,3 +436,269 @@ async def test_internal_refund_endpoint_and_hitl_decision_dispatch(
     assert decisions[0]["mode"] == "customer"
     assert decisions[1]["decision"] == "rejected"
     assert decisions[1]["approval_token"] is None
+
+
+@pytest.mark.asyncio
+async def test_internal_hmac_replay_fails_closed_on_redis_error(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding B-1: Redis failure during HMAC replay check returns 503 SERVICE_UNAVAILABLE."""
+
+    class BrokenRedis:
+        async def set(self, *_args, **_kwargs):
+            raise ConnectionError("Redis unreachable")
+
+    monkeypatch.setattr("app.api.v1.internal.get_redis_client", lambda: BrokenRedis())
+
+    internal_path = f"/api/v1/internal/invoices/{CHARLIE_INVOICE_ID}/refund"
+    raw_body = json.dumps(
+        {
+            "actor_id": str(BOB_USER_ID),
+            "org_id": str(ORG_A_ID),
+            "amount": "10.00",
+            "reason": "Redis outage test",
+            "idempotency_key": f"b1-redis-down-{uuid.uuid4()}",
+        }
+    ).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        **sign_internal_headers(
+            service_id="mcp-service",
+            method="POST",
+            path=internal_path,
+            body=raw_body,
+        ),
+    }
+
+    resp = await client.post(internal_path, content=raw_body, headers=headers)
+    assert resp.status_code == 503
+    assert resp.json()["error"]["code"] == "SERVICE_UNAVAILABLE"
+
+
+def test_production_settings_reject_default_secrets_and_enforce_pool_budget() -> None:
+    """Findings B-2 & B-7: Settings enforce 5/5 pool defaults and reject dev secrets in production."""
+    dev_settings = Settings(_env_file=None)
+    assert dev_settings.DB_POOL_SIZE == 5
+    assert dev_settings.DB_MAX_OVERFLOW == 5
+
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            ENVIRONMENT="production",
+            JWT_SECRET_KEY="dev-secret-key-change-in-production-min-32-chars",
+            INTERNAL_SERVICE_KEY="prod-strong-secret-key-at-least-32-characters",
+        )
+
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            ENVIRONMENT="production",
+            JWT_SECRET_KEY="prod-strong-jwt-secret-key-at-least-32-chars",
+            INTERNAL_SERVICE_KEY="",
+        )
+
+    prod_ok = Settings(
+        _env_file=None,
+        ENVIRONMENT="production",
+        JWT_SECRET_KEY="prod-strong-jwt-secret-key-at-least-32-chars",
+        INTERNAL_SERVICE_KEY="prod-strong-internal-secret-key-32-plus-chars",
+    )
+    assert prod_ok.ENVIRONMENT == "production"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_identical_refunds_execute_exactly_once(
+    client: AsyncClient,
+    bob_headers: dict[str, str],
+) -> None:
+    """Finding B-3: Concurrent identical issue_refund calls serialize and refund only once."""
+    test_inv_id = uuid.uuid4()
+    async with async_session_factory() as db:
+        await set_db_tenant_context(db, ORG_A_ID)
+        db.add(
+            Invoice(
+                id=test_inv_id,
+                org_id=ORG_A_ID,
+                customer_id=uuid.UUID("ccccccc2-2222-2222-2222-222222222222"),
+                product_name="Concurrent Refund Lock Test",
+                amount=Decimal("100.00"),
+                currency="USD",
+                status="paid",
+                refunded_amount=Decimal("0.00"),
+            )
+        )
+        await db.commit()
+
+    idem_key = f"concurrent-{uuid.uuid4()}"
+    payload = {
+        "amount": "50.00",
+        "reason": "Concurrent duplicate check",
+        "idempotency_key": idem_key,
+    }
+
+    r1, r2 = await asyncio.gather(
+        client.post(f"/api/v1/invoices/{test_inv_id}/refund", json=payload, headers=bob_headers),
+        client.post(f"/api/v1/invoices/{test_inv_id}/refund", json=payload, headers=bob_headers),
+    )
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+    assert Decimal(str(r1.json()["remaining_balance"])) == Decimal("50.00")
+    assert Decimal(str(r2.json()["remaining_balance"])) == Decimal("50.00")
+
+    # Verify DB invoice was mutated exactly once and replay does not raise MultipleResultsFound
+    async with async_session_factory() as db:
+        await set_db_tenant_context(db, ORG_A_ID)
+        inv = (await db.execute(select(Invoice).where(Invoice.id == test_inv_id))).scalar_one()
+        assert inv.refunded_amount == Decimal("50.00")
+
+    r3 = await client.post(f"/api/v1/invoices/{test_inv_id}/refund", json=payload, headers=bob_headers)
+    assert r3.status_code == 200
+    assert Decimal(str(r3.json()["remaining_balance"])) == Decimal("50.00")
+
+
+@pytest.mark.asyncio
+async def test_idempotency_key_conflict_on_mismatch_and_org_isolation(
+    client: AsyncClient,
+    bob_headers: dict[str, str],
+    dave_headers: dict[str, str],
+) -> None:
+    """Finding B-4: Reusing idempotency_key with different invoice/amount returns 409; Org B stays isolated."""
+    inv_a1 = uuid.uuid4()
+    inv_a2 = uuid.uuid4()
+    inv_b1 = uuid.uuid4()
+
+    async with async_session_factory() as db:
+        await set_db_tenant_context(db, ORG_A_ID)
+        db.add_all(
+            [
+                Invoice(
+                    id=inv_a1,
+                    org_id=ORG_A_ID,
+                    customer_id=uuid.UUID("ccccccc2-2222-2222-2222-222222222222"),
+                    product_name="Idempotency Scope A1",
+                    amount=Decimal("100.00"),
+                    currency="USD",
+                    status="paid",
+                    refunded_amount=Decimal("0.00"),
+                ),
+                Invoice(
+                    id=inv_a2,
+                    org_id=ORG_A_ID,
+                    customer_id=uuid.UUID("ccccccc2-2222-2222-2222-222222222222"),
+                    product_name="Idempotency Scope A2",
+                    amount=Decimal("100.00"),
+                    currency="USD",
+                    status="paid",
+                    refunded_amount=Decimal("0.00"),
+                ),
+            ]
+        )
+        await db.commit()
+
+        await set_db_tenant_context(db, ORG_B_ID)
+        db.add(
+            Invoice(
+                id=inv_b1,
+                org_id=ORG_B_ID,
+                customer_id=uuid.UUID("eeeeeee2-2222-2222-2222-222222222222"),
+                product_name="Idempotency Scope B1",
+                amount=Decimal("100.00"),
+                currency="USD",
+                status="paid",
+                refunded_amount=Decimal("0.00"),
+            )
+        )
+        await db.commit()
+
+    shared_key = f"scoped-key-{uuid.uuid4()}"
+    ok_resp = await client.post(
+        f"/api/v1/invoices/{inv_a1}/refund",
+        headers=bob_headers,
+        json={"amount": "20.00", "reason": "First refund", "idempotency_key": shared_key},
+    )
+    assert ok_resp.status_code == 200
+
+    # (a) Different amount with same idempotency_key -> 409 CONFLICT
+    diff_amt = await client.post(
+        f"/api/v1/invoices/{inv_a1}/refund",
+        headers=bob_headers,
+        json={"amount": "30.00", "reason": "Changed amount", "idempotency_key": shared_key},
+    )
+    assert diff_amt.status_code == 409
+
+    # (b) Different invoice_id with same idempotency_key -> 409 CONFLICT
+    diff_inv = await client.post(
+        f"/api/v1/invoices/{inv_a2}/refund",
+        headers=bob_headers,
+        json={"amount": "20.00", "reason": "Different invoice", "idempotency_key": shared_key},
+    )
+    assert diff_inv.status_code == 409
+
+    # (c) Org B (Dave) using identical key on Org B invoice executes independently -> 200 OK
+    org_b_resp = await client.post(
+        f"/api/v1/invoices/{inv_b1}/refund",
+        headers=dave_headers,
+        json={"amount": "20.00", "reason": "Org B independent", "idempotency_key": shared_key},
+    )
+    assert org_b_resp.status_code == 200
+    assert Decimal(str(org_b_resp.json()["remaining_balance"])) == Decimal("80.00")
+
+
+@pytest.mark.asyncio
+async def test_hitl_decision_guard_fails_closed_on_redis_error_and_locks_thread_id(
+    client: AsyncClient,
+    alice_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding B-5: thread_id-only HITL requests are single-use and Redis errors fail closed (503)."""
+    test_inv_id = uuid.uuid4()
+    async with async_session_factory() as db:
+        await set_db_tenant_context(db, ORG_A_ID)
+        db.add(
+            Invoice(
+                id=test_inv_id,
+                org_id=ORG_A_ID,
+                customer_id=uuid.UUID("ccccccc2-2222-2222-2222-222222222222"),
+                product_name="Thread HITL Lock Test",
+                amount=Decimal("250.00"),
+                currency="USD",
+                status="paid",
+                refunded_amount=Decimal("0.00"),
+            )
+        )
+        await db.commit()
+
+    thread_only_id = uuid.uuid4()
+    r1, r2 = await asyncio.gather(
+        client.post(
+            f"/api/v1/invoices/{test_inv_id}/approve-refund",
+            headers=alice_headers,
+            json={"amount": "250.00", "thread_id": str(thread_only_id), "mode": "customer"},
+        ),
+        client.post(
+            f"/api/v1/invoices/{test_inv_id}/reject-refund",
+            headers=alice_headers,
+            json={
+                "amount": "250.00",
+                "reason": "Concurrent reject",
+                "thread_id": str(thread_only_id),
+                "mode": "customer",
+            },
+        ),
+    )
+    assert sorted([r1.status_code, r2.status_code]) == [200, 409]
+
+    # Redis outage on a fresh thread_id must fail closed with 503 SERVICE_UNAVAILABLE
+    class BrokenRedis:
+        async def set(self, *_args, **_kwargs):
+            raise ConnectionError("Redis unavailable")
+
+    monkeypatch.setattr("app.services.billing_service.get_redis_client", lambda: BrokenRedis())
+    outage_resp = await client.post(
+        f"/api/v1/invoices/{test_inv_id}/approve-refund",
+        headers=alice_headers,
+        json={"amount": "250.00", "thread_id": str(uuid.uuid4()), "mode": "customer"},
+    )
+    assert outage_resp.status_code == 503
+    assert outage_resp.json()["error"]["code"] == "SERVICE_UNAVAILABLE"

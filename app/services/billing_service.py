@@ -1,8 +1,9 @@
 """
 Billing, Invoices & HITL Refund Service Layer.
-Encapsulates tenant-isolated invoice queries, Redis/PostgreSQL idempotency checks,
-cryptographic HMAC-SHA256 HITL approval signing/verification, separation of duties,
-single-use Orchestrator resume dispatch, and atomic refund execution.
+Encapsulates tenant-isolated invoice queries, advisory-locked Redis/PostgreSQL
+idempotency checks with canonical request-hash verification, cryptographic HMAC-SHA256
+HITL approval signing/verification, separation of duties, fail-closed single-use
+Orchestrator resume dispatch, and atomic refund execution.
 """
 
 from __future__ import annotations
@@ -10,6 +11,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
+import struct
 import time
 import uuid
 from datetime import datetime, timezone
@@ -17,7 +20,8 @@ from decimal import Decimal
 from typing import Any, Optional
 
 import httpx
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import record_audit_log
@@ -36,6 +40,7 @@ from app.schemas.billing import (
     RejectRefundResponse,
 )
 
+logger = logging.getLogger(__name__)
 settings = get_settings()
 HITL_APPROVAL_THRESHOLD = Decimal("100.00")
 HITL_APPROVAL_TTL_SECONDS = 900
@@ -53,7 +58,11 @@ class BillingForbiddenError(PermissionError):
 
 
 class BillingConflictError(RuntimeError):
-    """Raised when a single-use HITL decision is replayed for the same execution/job."""
+    """Raised on conflicting idempotency reuse or duplicate HITL decision."""
+
+
+class BillingUnavailableError(RuntimeError):
+    """Raised when required Redis coordination fails closed."""
 
 
 class BillingBadRequestError(ValueError):
@@ -103,6 +112,24 @@ def _sign_hitl_payload(
         sign_payload.encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
+
+
+def _compute_refund_request_hash(
+    *,
+    org_id: uuid.UUID,
+    invoice_id: uuid.UUID,
+    amount: Decimal,
+    actor_id: uuid.UUID,
+) -> str:
+    """Compute canonical SHA-256 fingerprint binding an idempotency_key to exact refund parameters."""
+    canonical = f"{org_id}:{invoice_id}:{amount:.2f}:{actor_id}"
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _advisory_lock_keys(namespace: str, scope: str) -> tuple[int, int]:
+    """Derive deterministic signed 32-bit integer pair for pg_advisory_xact_lock."""
+    digest = hashlib.sha256(f"{namespace}:{scope}".encode("utf-8")).digest()
+    return struct.unpack(">ii", digest[:8])
 
 
 async def _verify_and_check_approval_token(
@@ -156,34 +183,80 @@ async def _verify_and_check_approval_token(
     return signature
 
 
-async def _find_idempotent_refund(
+def _validate_idempotent_fingerprint(
+    *,
+    stored_hash: Optional[str],
+    expected_hash: str,
+    stored_invoice_id: uuid.UUID,
+    expected_invoice_id: uuid.UUID,
+    stored_amount: Decimal,
+    expected_amount: Decimal,
+) -> None:
+    """Reject reuse of an existing idempotency_key with mismatched refund parameters."""
+    if stored_hash:
+        if not hmac.compare_digest(stored_hash, expected_hash):
+            raise BillingConflictError(
+                "Idempotency key has already been used for a different refund request"
+            )
+        return
+    if stored_invoice_id != expected_invoice_id or stored_amount != expected_amount:
+        raise BillingConflictError(
+            "Idempotency key has already been used for a different refund request"
+        )
+
+
+async def _find_redis_idempotent_refund(
+    *,
+    org_id: uuid.UUID,
+    invoice_id: uuid.UUID,
+    idempotency_key: str,
+    requested_amount: Decimal,
+    request_hash: str,
+) -> Optional[RefundResponse]:
+    """Check Redis fast-path cache for an existing execution of idempotency_key."""
+    redis_key = f"idempotency:refund:{org_id}:{idempotency_key}"
+    try:
+        redis_client = get_redis_client()
+        cached_bytes = await redis_client.get(redis_key)
+    except Exception:
+        return None
+
+    if not cached_bytes:
+        return None
+
+    data = json.loads(cached_bytes.decode("utf-8") if isinstance(cached_bytes, bytes) else cached_bytes)
+    cached_invoice_id = uuid.UUID(data["invoice_id"])
+    cached_amount = Decimal(data["amount"])
+    _validate_idempotent_fingerprint(
+        stored_hash=data.get("request_hash"),
+        expected_hash=request_hash,
+        stored_invoice_id=cached_invoice_id,
+        expected_invoice_id=invoice_id,
+        stored_amount=cached_amount,
+        expected_amount=requested_amount,
+    )
+    return RefundResponse(
+        invoice_id=cached_invoice_id,
+        amount=cached_amount,
+        status=data["status"],
+        refunded_amount=Decimal(data["refunded_amount"]),
+        remaining_balance=Decimal(data["remaining_balance"]),
+        idempotency_key=idempotency_key,
+        audit_log_id=uuid.UUID(data["audit_log_id"]),
+        message="Refund operation previously processed (idempotent replay from cache)",
+    )
+
+
+async def _find_db_idempotent_refund(
     db: AsyncSession,
     *,
     org_id: uuid.UUID,
     invoice_id: uuid.UUID,
     idempotency_key: str,
     requested_amount: Decimal,
+    request_hash: str,
 ) -> Optional[RefundResponse]:
-    """Check Redis fast-path and durable audit_logs for a prior execution of idempotency_key."""
-    redis_key = f"idempotency:refund:{org_id}:{idempotency_key}"
-    try:
-        redis_client = get_redis_client()
-        cached_bytes = await redis_client.get(redis_key)
-        if cached_bytes:
-            data = json.loads(cached_bytes.decode("utf-8") if isinstance(cached_bytes, bytes) else cached_bytes)
-            return RefundResponse(
-                invoice_id=uuid.UUID(data["invoice_id"]),
-                amount=Decimal(data["amount"]),
-                status=data["status"],
-                refunded_amount=Decimal(data["refunded_amount"]),
-                remaining_balance=Decimal(data["remaining_balance"]),
-                idempotency_key=idempotency_key,
-                audit_log_id=uuid.UUID(data["audit_log_id"]),
-                message="Refund operation previously processed (idempotent replay from cache)",
-            )
-    except Exception:
-        pass
-
+    """Check durable audit_logs table under lock for a prior execution of idempotency_key."""
     existing_stmt = select(AuditLog).where(
         AuditLog.org_id == org_id,
         AuditLog.action == "refund.issue",
@@ -194,9 +267,19 @@ async def _find_idempotent_refund(
         return None
 
     details = existing_audit.details or {}
+    stored_invoice_id = existing_audit.resource_id or invoice_id
+    stored_amount = Decimal(details.get("amount", str(requested_amount)))
+    _validate_idempotent_fingerprint(
+        stored_hash=details.get("request_hash"),
+        expected_hash=request_hash,
+        stored_invoice_id=stored_invoice_id,
+        expected_invoice_id=invoice_id,
+        stored_amount=stored_amount,
+        expected_amount=requested_amount,
+    )
     return RefundResponse(
-        invoice_id=existing_audit.resource_id or invoice_id,
-        amount=Decimal(details.get("amount", str(requested_amount))),
+        invoice_id=stored_invoice_id,
+        amount=stored_amount,
         status=details.get("new_status", "refunded"),
         refunded_amount=Decimal(details.get("new_refunded_amount", "0.00")),
         remaining_balance=Decimal(details.get("remaining_balance", "0.00")),
@@ -210,18 +293,35 @@ async def _ensure_single_use_hitl_decision(
     db: AsyncSession,
     *,
     org_id: uuid.UUID,
+    invoice_id: uuid.UUID,
     decision_id: uuid.UUID,
     job_id: Optional[uuid.UUID],
     execution_id: Optional[uuid.UUID],
+    thread_id: Optional[uuid.UUID],
 ) -> None:
-    """Ensure a paused job_id or execution_id receives at most one HITL decision."""
+    """
+    Fail-closed single-use enforcement for paused Orchestrator HITL decisions.
+    Supports execution_id, job_id, and thread_id-only requests and serializes
+    concurrent callers with pg_advisory_xact_lock + Redis SET NX.
+    """
     filters = []
     if execution_id is not None:
         filters.append(AuditLog.details["execution_id"].astext == str(execution_id))
     if job_id is not None:
         filters.append(AuditLog.details["job_id"].astext == str(job_id))
+    if execution_id is None and job_id is None and thread_id is not None:
+        filters.append(
+            and_(
+                AuditLog.resource_id == invoice_id,
+                AuditLog.details["thread_id"].astext == str(thread_id),
+            )
+        )
     if not filters:
         return
+
+    scope_key = str(execution_id or job_id or f"{invoice_id}:{thread_id}")
+    k1, k2 = _advisory_lock_keys("hitl", f"{org_id}:{scope_key}")
+    await db.execute(text("SELECT pg_advisory_xact_lock(:k1, :k2)"), {"k1": k1, "k2": k2})
 
     existing_stmt = select(AuditLog.id).where(
         AuditLog.org_id == org_id,
@@ -231,29 +331,33 @@ async def _ensure_single_use_hitl_decision(
     if (await db.execute(existing_stmt)).scalar_one_or_none():
         raise BillingConflictError("HITL decision already recorded for this paused execution")
 
-    scope_id = execution_id or job_id
     try:
         redis_client = get_redis_client()
         claimed = await redis_client.set(
-            f"{HITL_DECISION_LOCK_PREFIX}{org_id}:{scope_id}",
+            f"{HITL_DECISION_LOCK_PREFIX}{org_id}:{scope_key}",
             str(decision_id),
             nx=True,
             ex=IDEMPOTENCY_CACHE_TTL_SECONDS,
         )
-        if not claimed:
-            raise BillingConflictError("HITL decision already recorded for this paused execution")
-    except BillingConflictError:
-        raise
-    except Exception:
-        pass
+    except Exception as exc:
+        raise BillingUnavailableError("HITL decision coordination store unavailable") from exc
+
+    if not claimed:
+        raise BillingConflictError("HITL decision already recorded for this paused execution")
 
 
 async def _dispatch_hitl_decision(payload: dict[str, Any]) -> bool:
     """
     Deliver a committed HITL decision to the Orchestrator via Redis Stream
-    (`stream:hitl_decisions`) and optional authenticated HTTP callback.
+    (`stream:hitl_decisions`) and optional HMAC-signed HTTP callback.
     """
     dispatched = False
+    meta = {
+        "decision_id": payload.get("decision_id"),
+        "execution_id": payload.get("execution_id"),
+        "job_id": payload.get("job_id"),
+        "thread_id": payload.get("thread_id"),
+    }
     try:
         redis_client = get_redis_client()
         await redis_client.xadd(
@@ -263,8 +367,15 @@ async def _dispatch_hitl_decision(payload: dict[str, Any]) -> bool:
             approximate=True,
         )
         dispatched = True
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning(
+            "HITL stream dispatch failed (%s): decision=%s execution=%s job=%s thread=%s",
+            type(exc).__name__,
+            meta["decision_id"],
+            meta["execution_id"],
+            meta["job_id"],
+            meta["thread_id"],
+        )
 
     if settings.ORCHESTRATOR_INTERNAL_URL:
         callback_path = "/internal/hitl/decision"
@@ -288,8 +399,21 @@ async def _dispatch_hitl_decision(payload: dict[str, Any]) -> bool:
                 )
                 if resp.status_code < 300:
                     dispatched = True
-        except Exception:
-            pass
+                else:
+                    logger.warning(
+                        "HITL HTTP webhook returned status=%s decision=%s execution=%s",
+                        resp.status_code,
+                        meta["decision_id"],
+                        meta["execution_id"],
+                    )
+        except Exception as exc:
+            logger.warning(
+                "HITL HTTP webhook failed (%s): decision=%s execution=%s job=%s",
+                type(exc).__name__,
+                meta["decision_id"],
+                meta["execution_id"],
+                meta["job_id"],
+            )
 
     return dispatched
 
@@ -382,9 +506,11 @@ async def approve_refund(
         await _ensure_single_use_hitl_decision(
             db,
             org_id=org_id,
+            invoice_id=invoice.id,
             decision_id=decision_id,
             job_id=payload.job_id,
             execution_id=payload.execution_id,
+            thread_id=payload.thread_id,
         )
 
     expires_at = int(time.time()) + HITL_APPROVAL_TTL_SECONDS
@@ -424,8 +550,11 @@ async def approve_refund(
         resource_id=invoice.id,
         details=audit_details,
     )
-    # Persist Backend approval BEFORE dispatching resume to Orchestrator
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise BillingConflictError("HITL decision already recorded for this paused execution") from exc
 
     resume_dispatched = False
     if decision_id is not None:
@@ -484,9 +613,11 @@ async def reject_refund(
     await _ensure_single_use_hitl_decision(
         db,
         org_id=org_id,
+        invoice_id=invoice.id,
         decision_id=decision_id,
         job_id=payload.job_id,
         execution_id=payload.execution_id,
+        thread_id=payload.thread_id,
     )
 
     audit_entry = record_audit_log(
@@ -507,7 +638,11 @@ async def reject_refund(
             "mode": payload.mode,
         },
     )
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise BillingConflictError("HITL decision already recorded for this paused execution") from exc
 
     has_orchestrator_ctx = any(
         v is not None for v in (payload.job_id, payload.execution_id, payload.thread_id)
@@ -551,18 +686,30 @@ async def issue_refund(
     actor_is_super_admin: bool = False,
 ) -> RefundResponse:
     """
-    Execute a refund with idempotency, row locking (SELECT ... FOR UPDATE),
-    balance checks, HITL HMAC verification (> $100), separation of duties, and audit logging.
+    Execute a refund serialized by (org_id, idempotency_key) advisory lock and
+    Invoice row lock (SELECT ... FOR UPDATE), verifying canonical request_hash,
+    balance limits, HITL HMAC approval (> $100), and audit log uniqueness.
     """
-    replayed = await _find_idempotent_refund(
-        db,
+    request_hash = _compute_refund_request_hash(
+        org_id=org_id,
+        invoice_id=invoice_id,
+        amount=payload.amount,
+        actor_id=actor_id,
+    )
+
+    cached_replay = await _find_redis_idempotent_refund(
         org_id=org_id,
         invoice_id=invoice_id,
         idempotency_key=payload.idempotency_key,
         requested_amount=payload.amount,
+        request_hash=request_hash,
     )
-    if replayed is not None:
-        return replayed
+    if cached_replay is not None:
+        return cached_replay
+
+    # Serialize concurrent requests sharing (org_id, idempotency_key) BEFORE DB check
+    k1, k2 = _advisory_lock_keys("refund", f"{org_id}:{payload.idempotency_key}")
+    await db.execute(text("SELECT pg_advisory_xact_lock(:k1, :k2)"), {"k1": k1, "k2": k2})
 
     stmt = (
         select(Invoice)
@@ -572,6 +719,17 @@ async def issue_refund(
     invoice = (await db.execute(stmt)).scalar_one_or_none()
     if not invoice:
         raise BillingNotFoundError("Invoice not found")
+
+    db_replay = await _find_db_idempotent_refund(
+        db,
+        org_id=org_id,
+        invoice_id=invoice_id,
+        idempotency_key=payload.idempotency_key,
+        requested_amount=payload.amount,
+        request_hash=request_hash,
+    )
+    if db_replay is not None:
+        return db_replay
 
     remaining_balance = invoice.amount - invoice.refunded_amount
     if payload.amount <= Decimal("0.00"):
@@ -613,13 +771,31 @@ async def issue_refund(
             "amount": str(payload.amount),
             "reason": payload.reason,
             "idempotency_key": payload.idempotency_key,
+            "request_hash": request_hash,
             "approval_signature": approval_signature,
             "new_refunded_amount": str(invoice.refunded_amount),
             "new_status": invoice.status,
             "remaining_balance": str(new_remaining),
         },
     )
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        db_replay = await _find_db_idempotent_refund(
+            db,
+            org_id=org_id,
+            invoice_id=invoice_id,
+            idempotency_key=payload.idempotency_key,
+            requested_amount=payload.amount,
+            request_hash=request_hash,
+        )
+        if db_replay is not None:
+            return db_replay
+        raise BillingConflictError(
+            "Idempotency key conflict during concurrent refund execution"
+        ) from exc
+
     await db.refresh(invoice)
 
     redis_key = f"idempotency:refund:{org_id}:{payload.idempotency_key}"
@@ -634,6 +810,7 @@ async def issue_refund(
                 "refunded_amount": str(invoice.refunded_amount),
                 "remaining_balance": str(new_remaining),
                 "idempotency_key": payload.idempotency_key,
+                "request_hash": request_hash,
                 "audit_log_id": str(audit_entry.id),
             }),
             ex=IDEMPOTENCY_CACHE_TTL_SECONDS,
