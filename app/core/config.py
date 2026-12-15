@@ -18,11 +18,17 @@ class Settings(BaseSettings):
     PORT: int = 8000
 
     # PostgreSQL Connection Strings
+    # Toggle USE_RDS=false (via env or .env) to route runtime, Alembic, and pytest to local pgvector
+    USE_RDS: bool = True
     # Async driver for FastAPI runtime queries (non-superuser app_user enforces RLS)
     DATABASE_URL: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/support_ai_db"
     # Sync/admin driver for Alembic database migrations and seeding
     DATABASE_URL_SYNC: str = "postgresql+psycopg://postgres:postgres@localhost:5432/support_ai_db"
     DATABASE_ADMIN_URL: Optional[str] = None
+    LOCAL_DATABASE_URL: str = "postgresql+asyncpg://app_user:app_pass@localhost:5433/support_ai_db"
+    LOCAL_DATABASE_ADMIN_URL: str = (
+        "postgresql+asyncpg://postgres:postgres@localhost:5433/support_ai_db"
+    )
     DB_POOL_SIZE: int = 5
     DB_MAX_OVERFLOW: int = 5
 
@@ -57,7 +63,12 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_production_secrets(self) -> "Settings":
-        """Reject empty, short, or placeholder dev secrets when ENVIRONMENT == 'production'."""
+        """Apply USE_RDS toggle and reject empty, short, or dev secrets in production."""
+        if not self.USE_RDS:
+            self.DATABASE_URL = self.LOCAL_DATABASE_URL
+            self.DATABASE_ADMIN_URL = self.LOCAL_DATABASE_ADMIN_URL
+            self.DATABASE_URL_SYNC = self.LOCAL_DATABASE_ADMIN_URL
+
         if self.ENVIRONMENT == "production":
             for field_name in ("JWT_SECRET_KEY", "INTERNAL_SERVICE_KEY"):
                 val = (getattr(self, field_name) or "").strip()

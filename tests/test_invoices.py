@@ -507,6 +507,32 @@ def test_production_settings_reject_default_secrets_and_enforce_pool_budget() ->
     assert prod_ok.ENVIRONMENT == "production"
 
 
+def test_use_rds_toggle_routes_between_rds_and_local_postgres() -> None:
+    """USE_RDS=true preserves configured RDS URLs; USE_RDS=false switches to LOCAL_DATABASE_*."""
+    rds_cfg = Settings(
+        _env_file=None,
+        USE_RDS=True,
+        DATABASE_URL="postgresql+asyncpg://app_user:app_pass@rds.example.com:5432/support_ai_db",
+        DATABASE_ADMIN_URL="postgresql+asyncpg://postgres:pw@rds.example.com:5432/support_ai_db",
+    )
+    assert "rds.example.com" in rds_cfg.DATABASE_URL
+    assert "rds.example.com" in rds_cfg.migration_database_url
+
+    local_cfg = Settings(
+        _env_file=None,
+        USE_RDS=False,
+        DATABASE_URL="postgresql+asyncpg://app_user:app_pass@rds.example.com:5432/support_ai_db",
+        DATABASE_ADMIN_URL="postgresql+asyncpg://postgres:pw@rds.example.com:5432/support_ai_db",
+        LOCAL_DATABASE_URL="postgresql+asyncpg://app_user:app_pass@localhost:5433/support_ai_db",
+        LOCAL_DATABASE_ADMIN_URL="postgresql+asyncpg://postgres:postgres@localhost:5433/support_ai_db",
+    )
+    assert local_cfg.DATABASE_URL == "postgresql+asyncpg://app_user:app_pass@localhost:5433/support_ai_db"
+    assert (
+        local_cfg.migration_database_url
+        == "postgresql+asyncpg://postgres:postgres@localhost:5433/support_ai_db"
+    )
+
+
 @pytest.mark.asyncio
 async def test_concurrent_identical_refunds_execute_exactly_once(
     client: AsyncClient,
