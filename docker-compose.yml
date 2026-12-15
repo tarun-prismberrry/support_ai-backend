@@ -62,6 +62,7 @@ services:
       - JWT_ISSUER=support-ai-backend
       - JWT_AUDIENCE=support-ai-services
       - INTERNAL_SERVICE_KEY=${INTERNAL_SERVICE_KEY:-dev-internal-service-key-change-in-production}
+      - ORCHESTRATOR_INTERNAL_URL=${ORCHESTRATOR_INTERNAL_URL:-http://orchestrator-api:8002}
       - INTERNAL_SIGNATURE_MAX_SKEW_SECONDS=60
       - ALLOWED_INTERNAL_SERVICES=mcp-service,agent-orchestrator
     healthcheck:
