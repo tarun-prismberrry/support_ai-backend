@@ -14,7 +14,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.dependencies import UserContext, get_current_user
-from app.schemas.chat import ChatAcceptedResponse, ChatJobStatusResponse, ChatRequest
+from app.schemas.chat import (
+    ChatAcceptedResponse,
+    ChatConversationListResponse,
+    ChatConversationMessagesResponse,
+    ChatJobStatusResponse,
+    ChatMode,
+    ChatRequest,
+)
 from app.services import chat_service
 
 router = APIRouter(prefix="/chat", tags=["Async Chat Gateway"])
@@ -56,6 +63,70 @@ async def enqueue_chat(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except chat_service.ChatNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except chat_service.ChatServiceUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
+
+@router.get(
+    "/conversations",
+    response_model=ChatConversationListResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def list_chat_conversations(
+    mode: Optional[ChatMode] = Query(None, description="Filter by conversation channel ('customer' or 'copilot')"),
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    current_user: UserContext = Depends(get_current_user),
+) -> ChatConversationListResponse:
+    """List persisted AI conversations scoped to the authenticated caller and tenant."""
+    try:
+        return await chat_service.list_user_conversations(
+            current_user=current_user,
+            mode=mode,
+            limit=limit,
+            offset=offset,
+        )
+    except chat_service.ChatForbiddenError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except chat_service.ChatValidationError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+    except chat_service.ChatServiceUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
+
+@router.get(
+    "/conversations/{conversation_id}/messages",
+    response_model=ChatConversationMessagesResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def get_chat_conversation_messages(
+    conversation_id: str,
+    mode: Optional[ChatMode] = Query(None, description="Optional channel scope ('customer' or 'copilot')"),
+    limit: int = Query(100, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    current_user: UserContext = Depends(get_current_user),
+) -> ChatConversationMessagesResponse:
+    """Retrieve persisted chronological message history for an owned AI conversation."""
+    try:
+        return await chat_service.get_user_conversation_messages(
+            current_user=current_user,
+            conversation_id=conversation_id,
+            mode=mode,
+            limit=limit,
+            offset=offset,
+        )
+    except chat_service.ChatForbiddenError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except chat_service.ChatNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except chat_service.ChatValidationError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
     except chat_service.ChatServiceUnavailableError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
