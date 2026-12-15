@@ -42,6 +42,12 @@ class Settings(BaseSettings):
     ALLOWED_INTERNAL_SERVICES: str = "mcp-service,agent-orchestrator"
     ORCHESTRATOR_INTERNAL_URL: Optional[str] = None
 
+    # External Independent RAG Microservice Integration (Option A)
+    RAG_SERVICE_URL: Optional[str] = None
+    RAG_SERVICE_TOKEN: Optional[str] = None
+    RAG_TIMEOUT_SECONDS: float = 30.0
+    RAG_MAX_UPLOAD_BYTES: int = 25 * 1024 * 1024
+
     # Pydantic v2 Settings Configuration
     model_config = SettingsConfigDict(
         env_file=".env",

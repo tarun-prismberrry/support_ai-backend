@@ -300,10 +300,13 @@ Financial mutations NEVER bypass `app/services/billing_service.py`, and all fina
   2. Alice (`Org_Admin`) approves (`POST /api/v1/invoices/{invoice_id}/approve-refund`) or rejects (`POST /api/v1/invoices/{invoice_id}/reject-refund`) using her live JWT. Backend commits the `AuditLog` (`refund.approve` / `refund.reject`) and single-use execution lock (`hitl:decision:{org_id}:{execution_id|job_id}`) FIRST (`409 CONFLICT` on duplicate decision), then dispatches the decision payload (`decision_id`, `decision`, `job_id`, `execution_id`, `thread_id`, `mode`, `approval_token`) to Redis Stream `stream:hitl_decisions` (and HMAC-signed `POST {ORCHESTRATOR_INTERNAL_URL}/internal/hitl/decision` if configured).
   3. Refund execution runs either via `POST /api/v1/invoices/{invoice_id}/refund` (Admin/Staff live JWT) or `POST /api/v1/internal/invoices/{invoice_id}/refund` (`actor_id` + `org_id` verified live in PostgreSQL).
 - **Internal Service-to-Service HMAC-SHA256 Signing (Zero Raw Secrets on the Wire):**
-  - Both `/api/v1/internal/*` (inbound from `mcp-service` / `agent-orchestrator`) and `/internal/hitl/decision` (outbound from `agentic-backend`) authenticate with 3 headers:
+  - Both `/api/v1/internal/*` (inbound from `mcp-service` / `agent-orchestrator`), `/internal/hitl/decision` (outbound from `agentic-backend`), and Option A RAG Gateway requests (`agentic-backend` -> `rag-service`) authenticate without raw secrets/JWTs on the wire:
     - `X-Service-Id`: `"mcp-service"` | `"agent-orchestrator"` | `"agentic-backend"`
     - `X-Timestamp`: Unix epoch seconds (`abs(now - ts) <= 60s`)
-    - `X-Service-Signature`: `HMAC_SHA256(INTERNAL_SERVICE_KEY, f"{service_id}:{timestamp}:{method}:{path}:{sha256(raw_body)}")` (single-use within 120s via Redis replay guard).
+    - `X-Request-ID`: Fresh per-request UUIDv4 (`required` on RAG Gateway calls to prevent same-second identical `GET` polling collisions; validated as UUID with single-use replay guard `>= 120s`)
+    - `X-Service-Signature`:
+      - RAG Gateway (and callers sending `X-Request-ID`): `HMAC_SHA256(INTERNAL_SERVICE_KEY, f"{service_id}:{timestamp}:{request_id}:{method}:{path}:{sha256(raw_body)}")`
+      - Legacy 5-part (`/api/v1/internal/*` when `X-Request-ID` is omitted): `HMAC_SHA256(INTERNAL_SERVICE_KEY, f"{service_id}:{timestamp}:{method}:{path}:{sha256(raw_body)}")`
   - Reverse proxies / Next.js edge MUST block `/api/v1/internal/*` from external public traffic.
 
 ---

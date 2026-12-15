@@ -169,11 +169,13 @@ async def test_stream_chat_events_over_redis_pubsub_and_enforce_owner(
     channel = f"{CHAT_EVENT_CHANNEL_PREFIX}{job_id}"
 
     async def publish_worker_events() -> None:
-        for _ in range(40):
+        for _ in range(200):
             subs = await redis_client.pubsub_numsub(channel)
             if subs and subs[0][1] >= 1:
                 break
             await asyncio.sleep(0.05)
+        else:
+            raise TimeoutError(f"SSE subscriber did not subscribe to {channel} within 10s")
 
         await redis_client.publish(
             channel,
@@ -193,7 +195,7 @@ async def test_stream_chat_events_over_redis_pubsub_and_enforce_owner(
         async with client.stream("GET", stream_url, headers=charlie_headers) as resp:
             assert resp.status_code == 200
             assert resp.headers["content-type"].startswith("text/event-stream")
-            raw_stream = (await resp.aread()).decode("utf-8")
+            raw_stream = (await asyncio.wait_for(resp.aread(), timeout=15.0)).decode("utf-8")
     finally:
         await publisher
 
@@ -231,11 +233,13 @@ async def test_stream_chat_replays_missed_history_and_deduplicates_pubsub(
     )
 
     async def publish_resumed_events() -> None:
-        for _ in range(40):
+        for _ in range(200):
             subs = await redis_client.pubsub_numsub(channel)
             if subs and subs[0][1] >= 1:
                 break
             await asyncio.sleep(0.05)
+        else:
+            raise TimeoutError(f"SSE subscriber did not subscribe to {channel} within 10s")
 
         # Duplicate seq 2 should be suppressed; seq 3 should be streamed
         await redis_client.publish(
@@ -252,7 +256,7 @@ async def test_stream_chat_replays_missed_history_and_deduplicates_pubsub(
         reconnect_headers = {**charlie_headers, "Last-Event-ID": "1"}
         async with client.stream("GET", stream_url, headers=reconnect_headers) as resp:
             assert resp.status_code == 200
-            raw_stream = (await resp.aread()).decode("utf-8")
+            raw_stream = (await asyncio.wait_for(resp.aread(), timeout=15.0)).decode("utf-8")
     finally:
         await publisher
 

@@ -6,15 +6,21 @@ and administrative article lifecycle operations.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import uuid
 
+import httpx
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import delete
 
+from app.core.config import get_settings
 from app.core.database import async_session_factory, set_db_tenant_context
 from app.models.audit import AuditLog
 from app.scripts.seed import generate_mock_vector
+from app.services import rag_client
 from tests.conftest import ORG_A_ID, ORG_B_ID
 
 # Deterministic seeded KB article UUIDs from app/scripts/seed.py
@@ -487,6 +493,326 @@ async def test_kb_batch_ingest_atomic_rbac_and_audit(
                 delete(AuditLog).where(
                     AuditLog.org_id == ORG_A_ID,
                     AuditLog.resource_id == doc_id,
+                )
+            )
+            await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_rag_pdf_upload_signs_raw_bytes_and_enforces_bounds(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    alice_headers: dict[str, str],
+    bob_headers: dict[str, str],
+    charlie_headers: dict[str, str],
+) -> None:
+    """Option A upload validates PDF/size/RBAC, hashes exact raw multipart bytes, and records audit."""
+    captured: list[httpx.Request] = []
+    job_id = uuid.uuid4()
+    doc_id = uuid.uuid4()
+    now_iso = "2026-12-15T12:00:00Z"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(
+            202,
+            json={
+                "job_id": str(job_id),
+                "document_id": str(doc_id),
+                "org_id": str(ORG_A_ID),
+                "status": "queued",
+                "access_level": "internal_staff",
+                "title": "Warranty Runbook",
+                "chunks_created": 0,
+                "error_message": None,
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            },
+        )
+
+    monkeypatch.setenv("RAG_SERVICE_URL", "http://rag.local")
+    get_settings.cache_clear()
+    rag_client.set_rag_transport_override(httpx.MockTransport(handler))
+    try:
+        pdf_bytes = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n"
+
+        # 1. Charlie and Bob lack kb.write -> 403 FORBIDDEN without calling RAG
+        for restricted in (charlie_headers, bob_headers):
+            r_forbidden = await client.post(
+                "/api/v1/kb/documents/upload",
+                files={"file": ("sop.pdf", pdf_bytes, "application/pdf")},
+                data={"access_level": "public"},
+                headers=restricted,
+            )
+            assert r_forbidden.status_code == 403
+        assert len(captured) == 0
+
+        # 2. Non-PDF and empty uploads fail validation cleanly (422)
+        r_txt = await client.post(
+            "/api/v1/kb/documents/upload",
+            files={"file": ("notes.txt", b"hello", "text/plain")},
+            data={"access_level": "public"},
+            headers=alice_headers,
+        )
+        assert r_txt.status_code == 422
+        r_empty = await client.post(
+            "/api/v1/kb/documents/upload",
+            files={"file": ("empty.pdf", b"", "application/pdf")},
+            data={"access_level": "public"},
+            headers=alice_headers,
+        )
+        assert r_empty.status_code == 422
+
+        # 3. Valid Admin PDF upload -> 202 Accepted with verified raw-body HMAC signature
+        r_ok = await client.post(
+            "/api/v1/kb/documents/upload",
+            files={"file": ("warranty.pdf", pdf_bytes, "application/pdf")},
+            data={"access_level": "internal_staff", "title": "Warranty Runbook"},
+            headers=alice_headers,
+        )
+        assert r_ok.status_code == 202, r_ok.text
+        body = r_ok.json()
+        assert body["job_id"] == str(job_id)
+        assert body["document_id"] == str(doc_id)
+        assert body["status"] == "queued"
+
+        assert len(captured) == 1
+        req = captured[0]
+        assert req.url.path == "/v1/ingestion/documents"
+        assert "authorization" not in {k.lower() for k in req.headers.keys()}
+        assert req.headers["x-org-id"] == str(ORG_A_ID)
+        assert uuid.UUID(req.headers["x-actor-id"])
+        assert set(req.headers["x-authorized-tiers"].split(",")) == {
+            "public",
+            "internal_staff",
+            "admin_only",
+        }
+        assert set(req.headers["x-permissions"].split(",")) & {"*", "kb.write"}
+        assert pdf_bytes in req.content
+
+        settings = get_settings()
+        req_id = req.headers["x-request-id"]
+        assert str(uuid.UUID(req_id)) == req_id.lower()
+        body_hash = hashlib.sha256(req.content).hexdigest()
+        canonical = (
+            f"{req.headers['x-service-id']}:{req.headers['x-timestamp']}:{req_id}"
+            f":POST:/v1/ingestion/documents:{body_hash}"
+        )
+        expected_sig = hmac.new(
+            settings.INTERNAL_SERVICE_KEY.encode("utf-8"),
+            canonical.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        assert hmac.compare_digest(req.headers["x-service-signature"], expected_sig)
+
+        # 4. Bounded memory guard rejects files exceeding RAG_MAX_UPLOAD_BYTES (413)
+        monkeypatch.setenv("RAG_MAX_UPLOAD_BYTES", "16")
+        get_settings.cache_clear()
+        r_large = await client.post(
+            "/api/v1/kb/documents/upload",
+            files={"file": ("big.pdf", pdf_bytes, "application/pdf")},
+            data={"access_level": "public"},
+            headers=alice_headers,
+        )
+        assert r_large.status_code == 413
+
+        # 5. Upload recorded in audit_logs
+        audit_resp = await client.get(
+            "/audit-logs",
+            params={"action": "kb.document_upload", "resource_id": str(doc_id)},
+            headers=alice_headers,
+        )
+        assert audit_resp.status_code == 200
+        assert len(audit_resp.json()) == 1
+    finally:
+        rag_client.set_rag_transport_override(None)
+        monkeypatch.delenv("RAG_MAX_UPLOAD_BYTES", raising=False)
+        monkeypatch.delenv("RAG_SERVICE_URL", raising=False)
+        get_settings.cache_clear()
+        async with async_session_factory() as db:
+            await set_db_tenant_context(db, ORG_A_ID)
+            await db.execute(
+                delete(AuditLog).where(
+                    AuditLog.org_id == ORG_A_ID,
+                    AuditLog.resource_id == doc_id,
+                )
+            )
+            await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_rag_status_list_delete_and_search_delegation(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    alice_headers: dict[str, str],
+    bob_headers: dict[str, str],
+    charlie_headers: dict[str, str],
+) -> None:
+    """Option A proxies job/doc status, document delete, and /kb/search with fail-closed behavior."""
+    job_id = uuid.uuid4()
+    admin_doc_id = uuid.uuid4()
+    public_doc_id = uuid.uuid4()
+    now_iso = "2026-12-15T12:00:00Z"
+    mode = {"fail": False, "conflict": False}
+    seen_paths: list[tuple[str, str, dict[str, str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append((request.method, request.url.path, dict(request.headers)))
+        if mode["fail"]:
+            raise httpx.ConnectError("RAG unavailable")
+        if request.method == "GET" and request.url.path == f"/v1/ingestion/jobs/{job_id}":
+            return httpx.Response(
+                200,
+                json={
+                    "job_id": str(job_id),
+                    "document_id": str(public_doc_id),
+                    "org_id": str(ORG_A_ID),
+                    "status": "completed",
+                    "chunks_created": 4,
+                    "error_message": None,
+                    "created_at": now_iso,
+                    "updated_at": now_iso,
+                },
+            )
+        if request.method == "GET" and request.url.path == "/v1/ingestion/documents":
+            return httpx.Response(
+                200,
+                json={
+                    "documents": [
+                        {
+                            "document_id": str(public_doc_id),
+                            "org_id": str(ORG_A_ID),
+                            "title": "Public Refund PDF",
+                            "access_level": "public",
+                            "status": "indexed",
+                            "chunk_count": 4,
+                            "created_at": now_iso,
+                            "updated_at": now_iso,
+                        }
+                    ]
+                },
+            )
+        if request.method == "GET" and request.url.path == f"/v1/ingestion/documents/{admin_doc_id}":
+            return httpx.Response(
+                200,
+                json={
+                    "document_id": str(admin_doc_id),
+                    "org_id": str(ORG_A_ID),
+                    "title": "Admin Runbook",
+                    "access_level": "admin_only",
+                    "status": "indexed",
+                    "chunk_count": 2,
+                    "created_at": now_iso,
+                    "updated_at": now_iso,
+                },
+            )
+        if request.method == "DELETE" and request.url.path == f"/v1/ingestion/documents/{public_doc_id}":
+            if mode["conflict"]:
+                return httpx.Response(409, json={"detail": "Active ingestion job in progress"})
+            return httpx.Response(
+                200,
+                json={"status": "deleted", "document_id": str(public_doc_id), "chunks_deleted": 4},
+            )
+        if request.method == "POST" and request.url.path == "/v1/kb/retrieve":
+            payload = json.loads(request.content.decode("utf-8"))
+            assert payload["query"] == "refund policy"
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "document_id": str(public_doc_id),
+                            "chunk_index": 0,
+                            "title": "Public Refund PDF",
+                            "content": "Refunds within 30 days.",
+                            "access_level": "public",
+                            "similarity_score": 0.91,
+                            "is_sibling": False,
+                        },
+                        {
+                            "document_id": str(admin_doc_id),
+                            "chunk_index": 0,
+                            "title": "Admin Secret PDF",
+                            "content": "Should be stripped for Charlie.",
+                            "access_level": "admin_only",
+                            "similarity_score": 0.99,
+                            "is_sibling": False,
+                        },
+                    ]
+                },
+            )
+        return httpx.Response(404, json={"detail": "Not found"})
+
+    monkeypatch.setenv("RAG_SERVICE_URL", "http://rag.local")
+    monkeypatch.setenv("RAG_SERVICE_TOKEN", "rag-bearer-test-token")
+    get_settings.cache_clear()
+    rag_client.set_rag_transport_override(httpx.MockTransport(handler))
+    try:
+        # Job status: staff/admin permitted, customer denied, and rapid back-to-back polls get unique nonces
+        assert (await client.get(f"/api/v1/kb/jobs/{job_id}", headers=charlie_headers)).status_code == 403
+        r_job = await client.get(f"/api/v1/kb/jobs/{job_id}", headers=bob_headers)
+        r_job_2 = await client.get(f"/api/v1/kb/jobs/{job_id}", headers=bob_headers)
+        assert r_job.status_code == 200
+        assert r_job_2.status_code == 200
+        assert r_job.json()["chunks_created"] == 4
+        poll_1_hdrs, poll_2_hdrs = seen_paths[0][2], seen_paths[1][2]
+        assert poll_1_hdrs["x-request-id"] != poll_2_hdrs["x-request-id"]
+        assert poll_1_hdrs["x-service-signature"] != poll_2_hdrs["x-service-signature"]
+
+        # List documents + defense-in-depth tier check on document status
+        r_list = await client.get("/api/v1/kb/documents", headers=charlie_headers)
+        assert r_list.status_code == 200
+        assert len(r_list.json()) == 1
+        assert (
+            await client.get(f"/api/v1/kb/documents/{admin_doc_id}", headers=bob_headers)
+        ).status_code == 403
+        assert (
+            await client.get(f"/api/v1/kb/documents/{admin_doc_id}", headers=alice_headers)
+        ).status_code == 200
+
+        # /kb/search proxies to /v1/kb/retrieve and strips out-of-tier chunks
+        r_search = await client.post(
+            "/api/v1/kb/search",
+            json={"query": "refund policy", "limit": 5},
+            headers=charlie_headers,
+        )
+        assert r_search.status_code == 200
+        hits = r_search.json()["results"]
+        assert len(hits) == 1
+        assert hits[0]["access_level"] == "public"
+        retrieve_headers = seen_paths[-1][2]
+        assert retrieve_headers["authorization"] == "Bearer rag-bearer-test-token"
+        assert retrieve_headers["x-authorized-tiers"] == "public"
+
+        # Delete document: RBAC, 409 conflict propagation, 200 + audit log
+        assert (
+            await client.delete(f"/api/v1/kb/documents/{public_doc_id}", headers=bob_headers)
+        ).status_code == 403
+        mode["conflict"] = True
+        assert (
+            await client.delete(f"/api/v1/kb/documents/{public_doc_id}", headers=alice_headers)
+        ).status_code == 409
+        mode["conflict"] = False
+        r_del = await client.delete(f"/api/v1/kb/documents/{public_doc_id}", headers=alice_headers)
+        assert r_del.status_code == 200
+        assert r_del.json()["chunks_deleted"] == 4
+
+        # Fail closed (503) if RAG is unreachable
+        mode["fail"] = True
+        assert (
+            await client.get(f"/api/v1/kb/jobs/{job_id}", headers=alice_headers)
+        ).status_code == 503
+    finally:
+        rag_client.set_rag_transport_override(None)
+        monkeypatch.delenv("RAG_SERVICE_URL", raising=False)
+        monkeypatch.delenv("RAG_SERVICE_TOKEN", raising=False)
+        get_settings.cache_clear()
+        async with async_session_factory() as db:
+            await set_db_tenant_context(db, ORG_A_ID)
+            await db.execute(
+                delete(AuditLog).where(
+                    AuditLog.org_id == ORG_A_ID,
+                    AuditLog.resource_id == public_doc_id,
                 )
             )
             await db.commit()

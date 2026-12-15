@@ -86,6 +86,10 @@ python-dotenv==1.2.4
     #   agentic-backend
     #   pydantic-settings
     #   uvicorn
+python-multipart==0.0.32 ; python_full_version < '3.11'
+    # via agentic-backend
+python-multipart==0.0.34 ; python_full_version >= '3.11'
+    # via agentic-backend
 pyyaml==6.0.4
     # via uvicorn
 redis==8.1.0 ; python_full_version < '3.11'

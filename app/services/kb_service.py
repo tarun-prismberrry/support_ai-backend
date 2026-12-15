@@ -9,7 +9,7 @@ from __future__ import annotations
 import uuid
 from typing import Any, Optional
 
-from sqlalchemy import and_, delete, or_, select
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import record_audit_log
@@ -22,6 +22,7 @@ from app.schemas.rag import (
     KnowledgeBaseSearchRequest,
     KnowledgeBaseSearchResponse,
     KnowledgeBaseSearchResultItem,
+    RagDocumentStatusResponse,
 )
 
 
@@ -183,6 +184,96 @@ async def list_articles(
         .offset(offset)
     )
     return list((await db.execute(stmt)).scalars().all())
+
+
+async def list_documents(
+    db: AsyncSession,
+    *,
+    org_id: uuid.UUID,
+    authorized_kb_tiers: list[str],
+    access_level: Optional[AccessLevel] = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> list[RagDocumentStatusResponse]:
+    """Summarize Knowledge Base parent documents stored locally in support_ai_db."""
+    allowed_tiers = resolve_allowed_tiers(authorized_kb_tiers, access_level)
+    if not allowed_tiers:
+        return []
+
+    stmt = (
+        select(
+            KnowledgeBaseArticle.document_id,
+            KnowledgeBaseArticle.org_id,
+            func.min(KnowledgeBaseArticle.title).label("title"),
+            func.min(KnowledgeBaseArticle.access_level).label("access_level"),
+            func.count(KnowledgeBaseArticle.id).label("chunk_count"),
+            func.min(KnowledgeBaseArticle.created_at).label("created_at"),
+            func.max(KnowledgeBaseArticle.created_at).label("updated_at"),
+        )
+        .where(
+            KnowledgeBaseArticle.org_id == org_id,
+            KnowledgeBaseArticle.access_level.in_(allowed_tiers),
+        )
+        .group_by(KnowledgeBaseArticle.document_id, KnowledgeBaseArticle.org_id)
+        .order_by(func.max(KnowledgeBaseArticle.created_at).desc())
+        .limit(limit)
+        .offset(offset)
+    )
+    rows = (await db.execute(stmt)).all()
+    return [
+        RagDocumentStatusResponse(
+            document_id=r.document_id,
+            org_id=r.org_id,
+            title=r.title,
+            access_level=r.access_level,
+            status="completed",
+            chunk_count=int(r.chunk_count),
+            created_at=r.created_at,
+            updated_at=r.updated_at,
+        )
+        for r in rows
+    ]
+
+
+async def get_document(
+    db: AsyncSession,
+    *,
+    org_id: uuid.UUID,
+    authorized_kb_tiers: list[str],
+    document_id: uuid.UUID,
+) -> RagDocumentStatusResponse:
+    """Summarize one Knowledge Base document in support_ai_db enforcing tier access."""
+    stmt = (
+        select(
+            KnowledgeBaseArticle.document_id,
+            KnowledgeBaseArticle.org_id,
+            func.min(KnowledgeBaseArticle.title).label("title"),
+            func.min(KnowledgeBaseArticle.access_level).label("access_level"),
+            func.count(KnowledgeBaseArticle.id).label("chunk_count"),
+            func.min(KnowledgeBaseArticle.created_at).label("created_at"),
+            func.max(KnowledgeBaseArticle.created_at).label("updated_at"),
+        )
+        .where(
+            KnowledgeBaseArticle.org_id == org_id,
+            KnowledgeBaseArticle.document_id == document_id,
+        )
+        .group_by(KnowledgeBaseArticle.document_id, KnowledgeBaseArticle.org_id)
+    )
+    row = (await db.execute(stmt)).one_or_none()
+    if row is None:
+        raise LookupError("Knowledge base document not found in this organization")
+    if row.access_level not in authorized_kb_tiers:
+        raise PermissionError(f"Permission denied: caller lacks access to '{row.access_level}' KB tier")
+    return RagDocumentStatusResponse(
+        document_id=row.document_id,
+        org_id=row.org_id,
+        title=row.title,
+        access_level=row.access_level,
+        status="completed",
+        chunk_count=int(row.chunk_count),
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
 
 
 async def search_articles(

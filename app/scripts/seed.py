@@ -168,6 +168,8 @@ async def seed_database() -> None:
             ("kb.read:public", "Read Public KB", "kb", "Access tier for public knowledge base articles"),
             ("kb.read:internal_staff", "Read Internal Staff KB", "kb", "Access tier for internal staff knowledge base articles"),
             ("kb.read:admin_only", "Read Admin KB", "kb", "Access tier for administrative knowledge base articles"),
+            ("kb.write", "Manage Knowledge Base Ingestion", "kb", "Upload, ingest, and replace Knowledge Base documents"),
+            ("kb.delete", "Delete Knowledge Base Documents", "kb", "Delete Knowledge Base documents and chunks"),
             ("role.manage", "Manage Roles & Permissions", "roles", "Create, edit, and assign custom tenant roles"),
             ("org.settings:write", "Manage Organization Routing Settings", "admin", "Configure ticket auto-assignment and routing strategy"),
         ]

@@ -8,7 +8,7 @@ import hmac
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import bcrypt
 import jwt
@@ -117,13 +117,17 @@ def build_internal_signature(
     path: str,
     body: bytes,
     secret: str,
+    request_id: str | None = None,
 ) -> str:
     """
-    Compute HMAC-SHA256 signature binding service identity, timestamp, HTTP method,
-    request path, and SHA-256 body digest so secrets never travel over HTTP.
+    Compute HMAC-SHA256 signature binding service identity, timestamp, optional per-request
+    UUID nonce (X-Request-ID), HTTP method, request path, and SHA-256 body digest.
     """
     body_hash = compute_body_sha256(body)
-    canonical = f"{service_id}:{timestamp}:{method.upper()}:{path}:{body_hash}"
+    if request_id is not None:
+        canonical = f"{service_id}:{timestamp}:{request_id}:{method.upper()}:{path}:{body_hash}"
+    else:
+        canonical = f"{service_id}:{timestamp}:{method.upper()}:{path}:{body_hash}"
     return hmac.new(
         secret.encode("utf-8"),
         canonical.encode("utf-8"),
@@ -139,9 +143,12 @@ def sign_internal_headers(
     body: bytes,
     secret: str | None = None,
     timestamp: int | None = None,
+    request_id: str | None = None,
+    include_request_id: bool = False,
 ) -> dict[str, str]:
-    """Generate X-Service-Id, X-Timestamp, and X-Service-Signature headers."""
+    """Generate X-Service-Id, X-Timestamp, optional X-Request-ID, and X-Service-Signature headers."""
     ts = int(time.time()) if timestamp is None else timestamp
+    req_id = request_id if request_id is not None else (str(uuid4()) if include_request_id else None)
     sig = build_internal_signature(
         service_id=service_id,
         timestamp=ts,
@@ -149,9 +156,13 @@ def sign_internal_headers(
         path=path,
         body=body,
         secret=secret or settings.INTERNAL_SERVICE_KEY,
+        request_id=req_id,
     )
-    return {
+    headers = {
         "X-Service-Id": service_id,
         "X-Timestamp": str(ts),
         "X-Service-Signature": sig,
     }
+    if req_id is not None:
+        headers["X-Request-ID"] = req_id
+    return headers

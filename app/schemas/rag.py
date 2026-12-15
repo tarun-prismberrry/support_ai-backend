@@ -205,3 +205,43 @@ class KnowledgeBaseSearchResponse(BaseModel):
     """Top-level retrieve_kb search response envelope."""
 
     results: list[KnowledgeBaseSearchResultItem]
+
+
+class RagIngestionJobResponse(BaseModel):
+    """Response returned when enqueuing or polling a RAG PDF ingestion job."""
+
+    job_id: uuid.UUID
+    document_id: Optional[uuid.UUID] = None
+    org_id: uuid.UUID
+    status: str
+    access_level: Optional[AccessLevel] = None
+    title: Optional[str] = None
+    chunks_created: Optional[int] = None
+    error_message: Optional[str] = None
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
+class RagJobStatusResponse(RagIngestionJobResponse):
+    """Polling response for an asynchronous RAG PDF ingestion job."""
+
+
+class RagDocumentStatusResponse(BaseModel):
+    """Metadata and ingestion status for a RAG-managed document."""
+
+    document_id: uuid.UUID
+    org_id: uuid.UUID
+    title: str
+    access_level: AccessLevel
+    status: str
+    chunk_count: int = 0
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
+class RagDeleteDocumentResponse(BaseModel):
+    """Response returned after delegating KB document deletion to RAG."""
+
+    status: str
+    document_id: uuid.UUID
+    chunks_deleted: int = 0

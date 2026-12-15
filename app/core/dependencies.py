@@ -257,6 +257,25 @@ def require_permission(required_permission: str):
     return permission_checker
 
 
+def require_any_permission(*required_permissions: str):
+    """
+    Dependency factory that verifies caller holds at least one of the listed permissions
+    (or administrative wildcard '*').
+    """
+    async def any_permission_checker(
+        current_user: UserContext = Depends(get_current_user),
+    ) -> UserContext:
+        if any(current_user.has_permission(perm) for perm in required_permissions):
+            return current_user
+        joined = "' or '".join(required_permissions)
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Permission denied: missing required permission '{joined}'",
+        )
+
+    return any_permission_checker
+
+
 def require_permission_live(required_permission: str):
     """
     Live-DB dependency factory bypassing Redis cache for financial/HITL endpoints.

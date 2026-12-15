@@ -36,11 +36,12 @@ async def verify_internal_service_signature(
     request: Request,
     x_service_id: Optional[str] = Header(default=None, alias="X-Service-Id"),
     x_timestamp: Optional[str] = Header(default=None, alias="X-Timestamp"),
+    x_request_id: Optional[str] = Header(default=None, alias="X-Request-ID"),
     x_service_signature: Optional[str] = Header(default=None, alias="X-Service-Signature"),
 ) -> str:
     """
     Verify timestamped HMAC-SHA256 service signature and enforce 60s skew + replay window.
-    Canonical string: "{service_id}:{timestamp}:{method}:{path}:{sha256(body)}".
+    Supports both 6-part (with X-Request-ID UUID nonce) and 5-part canonical strings.
     """
     if not x_service_id or not x_timestamp or not x_service_signature:
         raise HTTPException(
@@ -66,6 +67,18 @@ async def verify_internal_service_signature(
             detail="Malformed X-Timestamp header",
         ) from exc
 
+    normalized_req_id: Optional[str] = None
+    if x_request_id is not None:
+        raw_req_id = x_request_id.strip()
+        try:
+            uuid.UUID(raw_req_id)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Malformed X-Request-ID header",
+            ) from exc
+        normalized_req_id = raw_req_id
+
     now_ts = int(time.time())
     if abs(now_ts - req_ts) > settings.INTERNAL_SIGNATURE_MAX_SKEW_SECONDS:
         raise HTTPException(
@@ -81,6 +94,7 @@ async def verify_internal_service_signature(
         path=request.url.path,
         body=raw_body,
         secret=settings.INTERNAL_SERVICE_KEY,
+        request_id=normalized_req_id,
     )
     sig_clean = x_service_signature.strip().lower()
     if not hmac.compare_digest(sig_clean, expected_sig):
@@ -89,10 +103,22 @@ async def verify_internal_service_signature(
             detail="Invalid internal service signature",
         )
 
-    # Single-use signature replay guard within 2x skew window
+    # Single-use replay guard within 2x skew window
     replay_ttl = settings.INTERNAL_SIGNATURE_MAX_SKEW_SECONDS * 2
     try:
         redis_client = get_redis_client()
+        if normalized_req_id is not None:
+            req_claimed = await redis_client.set(
+                f"internal:req:{service_id}:{normalized_req_id}",
+                "1",
+                nx=True,
+                ex=replay_ttl,
+            )
+            if not req_claimed:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Replayed internal request ID rejected",
+                )
         claimed = await redis_client.set(
             f"internal:sig:{service_id}:{sig_clean}",
             "1",
