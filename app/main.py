@@ -24,6 +24,7 @@ from app.api.v1.internal import router as internal_router
 from app.api.v1.invoices import router as invoices_router
 from app.api.v1.kb import router as kb_router
 from app.api.v1.notes import router as notes_router
+from app.api.v1.orgs import router as orgs_router
 from app.api.v1.roles import router as roles_router
 from app.api.v1.tickets import router as tickets_router
 from app.api.v1.users import router as users_router
@@ -124,6 +125,7 @@ def create_app() -> FastAPI:
         roles_router,
         customers_router,
         kb_router,
+        orgs_router,
         users_router,
         audit_logs_router,
     )

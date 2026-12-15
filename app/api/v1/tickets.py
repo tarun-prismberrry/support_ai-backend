@@ -13,16 +13,28 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.audit import record_audit_log
 from app.core.database import get_db
-from app.core.dependencies import UserContext, get_current_user
+from app.core.dependencies import UserContext, get_current_user, require_permission
 from app.models.ticket import Ticket, TicketMessage
 from app.models.user import Customer
 from app.schemas.ticket import (
+    TicketAssignRequest,
+    TicketAutoAssignRequest,
     TicketCreate,
     TicketMessageCreate,
     TicketMessageResponse,
     TicketResponse,
     TicketStatusUpdate,
+)
+from app.services.ticket_assignment_service import (
+    AssignmentBadRequestError,
+    AssignmentConflictError,
+    AssignmentNotFoundError,
+    _validate_target_agent,
+    assign_ticket_manual,
+    auto_assign_ticket,
+    claim_ticket,
 )
 
 router = APIRouter(prefix="/tickets", tags=["Tickets"])
@@ -42,6 +54,8 @@ async def list_or_search_tickets(
     status_filter: Optional[str] = Query(None, alias="status", description="Filter by status"),
     priority_filter: Optional[str] = Query(None, alias="priority", description="Filter by priority"),
     category_filter: Optional[str] = Query(None, alias="category", description="Filter by category"),
+    assigned_agent_id: Optional[uuid.UUID] = Query(None, description="Filter by assigned staff agent UUID"),
+    unassigned: bool = Query(False, description="When true, return only unassigned tickets"),
     limit: int = Query(10, ge=1, le=50),
     offset: int = Query(0, ge=0),
     current_user: UserContext = Depends(get_current_user),
@@ -64,6 +78,10 @@ async def list_or_search_tickets(
         stmt = stmt.where(Ticket.priority == priority_filter.lower())
     if category_filter:
         stmt = stmt.where(Ticket.category.ilike(category_filter.strip()))
+    if unassigned:
+        stmt = stmt.where(Ticket.assigned_agent_id.is_(None))
+    elif assigned_agent_id is not None:
+        stmt = stmt.where(Ticket.assigned_agent_id == assigned_agent_id)
     if query:
         search_pattern = f"%{query.strip()}%"
         stmt = stmt.where(
@@ -117,9 +135,27 @@ async def create_ticket(
             )
         target_customer_id = current_user.customer_id
 
+    explicit_agent_id: Optional[uuid.UUID] = None
+    if is_staff and payload.assigned_agent_id is not None:
+        try:
+            await _validate_target_agent(
+                db,
+                org_id=current_user.org_id,
+                agent_id=payload.assigned_agent_id,
+            )
+        except AssignmentNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except AssignmentBadRequestError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        explicit_agent_id = payload.assigned_agent_id
+
     ticket = Ticket(
         org_id=current_user.org_id,
         customer_id=target_customer_id,
+        assigned_agent_id=explicit_agent_id,
         title=payload.title.strip(),
         description=payload.description.strip(),
         category=payload.category.strip(),
@@ -129,9 +165,112 @@ async def create_ticket(
         status="open",
     )
     db.add(ticket)
+    await db.flush()
+
+    if explicit_agent_id is not None:
+        record_audit_log(
+            db,
+            org_id=current_user.org_id,
+            actor_id=current_user.user_id,
+            action="ticket.assigned",
+            resource_type="tickets",
+            resource_id=ticket.id,
+            details={
+                "previous_agent_id": None,
+                "assigned_agent_id": str(explicit_agent_id),
+            },
+        )
+    else:
+        await auto_assign_ticket(
+            db,
+            ticket_id=ticket.id,
+            org_id=current_user.org_id,
+            actor_id=current_user.user_id,
+            explicit=False,
+        )
+
     await db.commit()
     await db.refresh(ticket)
     return ticket
+
+
+def _raise_assignment_http(exc: Exception) -> None:
+    if isinstance(exc, AssignmentNotFoundError):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    if isinstance(exc, AssignmentConflictError):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    if isinstance(exc, AssignmentBadRequestError):
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+    raise exc
+
+
+@router.patch("/{ticket_id}/assign", response_model=TicketResponse, status_code=status.HTTP_200_OK)
+async def assign_ticket(
+    ticket_id: uuid.UUID,
+    payload: TicketAssignRequest,
+    current_user: UserContext = Depends(require_permission("ticket.write:org")),
+    db: AsyncSession = Depends(get_db),
+) -> Ticket:
+    """Manually assign, reassign, or unassign a ticket within the caller's organization."""
+    try:
+        return await assign_ticket_manual(
+            db,
+            ticket_id=ticket_id,
+            org_id=current_user.org_id,
+            actor_id=current_user.user_id,
+            assigned_agent_id=payload.assigned_agent_id,
+        )
+    except Exception as exc:
+        _raise_assignment_http(exc)
+        raise
+
+
+@router.post("/{ticket_id}/claim", response_model=TicketResponse, status_code=status.HTTP_200_OK)
+async def claim_unassigned_ticket(
+    ticket_id: uuid.UUID,
+    current_user: UserContext = Depends(require_permission("ticket.write:org")),
+    db: AsyncSession = Depends(get_db),
+) -> Ticket:
+    """Atomically claim an unassigned ticket from the org queue for the authenticated staff agent."""
+    if current_user.customer_id is not None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only staff agents can claim tickets",
+        )
+    try:
+        return await claim_ticket(
+            db,
+            ticket_id=ticket_id,
+            org_id=current_user.org_id,
+            actor_id=current_user.user_id,
+        )
+    except Exception as exc:
+        _raise_assignment_http(exc)
+        raise
+
+
+@router.post("/{ticket_id}/auto-assign", response_model=TicketResponse, status_code=status.HTTP_200_OK)
+async def auto_assign_ticket_route(
+    ticket_id: uuid.UUID,
+    payload: Optional[TicketAutoAssignRequest] = None,
+    current_user: UserContext = Depends(require_permission("ticket.write:org")),
+    db: AsyncSession = Depends(get_db),
+) -> Ticket:
+    """Assign or re-route a ticket using the organization's round-robin or least-loaded policy."""
+    req = payload or TicketAutoAssignRequest()
+    try:
+        return await auto_assign_ticket(
+            db,
+            ticket_id=ticket_id,
+            org_id=current_user.org_id,
+            actor_id=current_user.user_id,
+            strategy=req.strategy,
+            force=req.force,
+            explicit=True,
+        )
+    except Exception as exc:
+        _raise_assignment_http(exc)
+        raise
 
 
 @router.get("/{ticket_id}", response_model=TicketResponse, status_code=status.HTTP_200_OK)

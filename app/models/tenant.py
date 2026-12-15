@@ -10,7 +10,7 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text, UniqueConstraint, func
+from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, String, Text, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -163,3 +163,56 @@ class Role(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     def permission_slugs(self) -> list[str]:
         """Convenience property returning permission string slugs."""
         return [p.slug for p in self.permissions]
+
+
+class OrgRoutingSettings(Base):
+    """Per-organization ticket auto-assignment and routing configuration."""
+
+    __tablename__ = "org_routing_settings"
+
+    org_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    auto_assign_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    strategy: Mapped[str] = mapped_column(String(32), default="round_robin", nullable=False)
+    assign_on_escalation_only: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+    __table_args__ = (
+        CheckConstraint("strategy IN ('round_robin', 'least_loaded')", name="ck_org_routing_strategy"),
+    )
+
+
+class OrgRoutingState(Base):
+    """Per-organization round-robin cursor state locked transactionally via SELECT FOR UPDATE."""
+
+    __tablename__ = "org_routing_state"
+
+    org_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    last_assigned_agent_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )

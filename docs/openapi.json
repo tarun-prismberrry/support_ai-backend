@@ -387,6 +387,37 @@
             "description": "Filter by category"
           },
           {
+            "name": "assigned_agent_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter by assigned staff agent UUID",
+              "title": "Assigned Agent Id"
+            },
+            "description": "Filter by assigned staff agent UUID"
+          },
+          {
+            "name": "unassigned",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "When true, return only unassigned tickets",
+              "default": false,
+              "title": "Unassigned"
+            },
+            "description": "When true, return only unassigned tickets"
+          },
+          {
             "name": "limit",
             "in": "query",
             "required": false,
@@ -461,6 +492,180 @@
         },
         "responses": {
           "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TicketResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tickets/{ticket_id}/assign": {
+      "patch": {
+        "tags": [
+          "Tickets"
+        ],
+        "summary": "Assign Ticket",
+        "description": "Manually assign, reassign, or unassign a ticket within the caller's organization.",
+        "operationId": "assign_ticket_api_v1_tickets__ticket_id__assign_patch",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ticket_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Ticket Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TicketAssignRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TicketResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tickets/{ticket_id}/claim": {
+      "post": {
+        "tags": [
+          "Tickets"
+        ],
+        "summary": "Claim Unassigned Ticket",
+        "description": "Atomically claim an unassigned ticket from the org queue for the authenticated staff agent.",
+        "operationId": "claim_unassigned_ticket_api_v1_tickets__ticket_id__claim_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ticket_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Ticket Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TicketResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tickets/{ticket_id}/auto-assign": {
+      "post": {
+        "tags": [
+          "Tickets"
+        ],
+        "summary": "Auto Assign Ticket Route",
+        "description": "Assign or re-route a ticket using the organization's round-robin or least-loaded policy.",
+        "operationId": "auto_assign_ticket_route_api_v1_tickets__ticket_id__auto_assign_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ticket_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Ticket Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TicketAutoAssignRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
@@ -2264,6 +2469,78 @@
         }
       }
     },
+    "/api/v1/orgs/routing-settings": {
+      "get": {
+        "tags": [
+          "Organizations"
+        ],
+        "summary": "Get Routing Settings",
+        "description": "Retrieve the caller organization's ticket auto-assignment configuration.",
+        "operationId": "get_routing_settings_api_v1_orgs_routing_settings_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrgRoutingSettingsResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "Organizations"
+        ],
+        "summary": "Put Routing Settings",
+        "description": "Update the caller organization's ticket auto-assignment settings.",
+        "operationId": "put_routing_settings_api_v1_orgs_routing_settings_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OrgRoutingSettingsUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrgRoutingSettingsResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/users": {
       "get": {
         "tags": [
@@ -2428,6 +2705,108 @@
             }
           }
         }
+      }
+    },
+    "/api/v1/users/agents": {
+      "get": {
+        "tags": [
+          "Users"
+        ],
+        "summary": "List Assignable Agents",
+        "description": "List active staff agents in the caller's org along with live active ticket counts.",
+        "operationId": "list_assignable_agents_api_v1_users_agents_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "available_only",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "When true, include only currently available agents",
+              "default": false,
+              "title": "Available Only"
+            },
+            "description": "When true, include only currently available agents"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AgentSummaryResponse"
+                  },
+                  "title": "Response List Assignable Agents Api V1 Users Agents Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/users/me/availability": {
+      "patch": {
+        "tags": [
+          "Users"
+        ],
+        "summary": "Patch My Availability",
+        "description": "Allow an authenticated staff agent to toggle availability and max active ticket limit.",
+        "operationId": "patch_my_availability_api_v1_users_me_availability_patch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentAvailabilityUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
       }
     },
     "/api/v1/users/{user_id}": {
@@ -2728,6 +3107,99 @@
   },
   "components": {
     "schemas": {
+      "AgentAvailabilityUpdate": {
+        "properties": {
+          "is_available": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Is Available"
+          },
+          "max_active_tickets": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 500.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Active Tickets"
+          }
+        },
+        "type": "object",
+        "title": "AgentAvailabilityUpdate",
+        "description": "Payload for staff agent self-availability and max workload updates."
+      },
+      "AgentSummaryResponse": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "org_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Org Id"
+          },
+          "full_name": {
+            "type": "string",
+            "title": "Full Name"
+          },
+          "email": {
+            "type": "string",
+            "title": "Email"
+          },
+          "role_name": {
+            "type": "string",
+            "title": "Role Name"
+          },
+          "is_active": {
+            "type": "boolean",
+            "title": "Is Active"
+          },
+          "is_available": {
+            "type": "boolean",
+            "title": "Is Available"
+          },
+          "max_active_tickets": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Active Tickets"
+          },
+          "active_ticket_count": {
+            "type": "integer",
+            "title": "Active Ticket Count"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "org_id",
+          "full_name",
+          "email",
+          "role_name",
+          "is_active",
+          "is_available",
+          "active_ticket_count"
+        ],
+        "title": "AgentSummaryResponse",
+        "description": "Eligible staff agent summary with live active workload for assignment UI."
+      },
       "ApproveRefundRequest": {
         "properties": {
           "amount": {
@@ -3992,6 +4464,96 @@
         "title": "LoginRequest",
         "description": "Credentials payload for POST /auth/login."
       },
+      "OrgRoutingSettingsResponse": {
+        "properties": {
+          "org_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Org Id"
+          },
+          "auto_assign_enabled": {
+            "type": "boolean",
+            "title": "Auto Assign Enabled"
+          },
+          "strategy": {
+            "type": "string",
+            "enum": [
+              "round_robin",
+              "least_loaded"
+            ],
+            "title": "Strategy"
+          },
+          "assign_on_escalation_only": {
+            "type": "boolean",
+            "title": "Assign On Escalation Only"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "org_id",
+          "auto_assign_enabled",
+          "strategy",
+          "assign_on_escalation_only",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "OrgRoutingSettingsResponse",
+        "description": "Per-organization ticket routing configuration."
+      },
+      "OrgRoutingSettingsUpdate": {
+        "properties": {
+          "auto_assign_enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Auto Assign Enabled"
+          },
+          "strategy": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "round_robin",
+                  "least_loaded"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Strategy"
+          },
+          "assign_on_escalation_only": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Assign On Escalation Only"
+          }
+        },
+        "type": "object",
+        "title": "OrgRoutingSettingsUpdate",
+        "description": "Payload to update per-organization ticket routing settings."
+      },
       "PermissionResponse": {
         "properties": {
           "id": {
@@ -4428,6 +4990,55 @@
         "title": "RoleUpdate",
         "description": "Payload for updating an existing custom tenant role."
       },
+      "TicketAssignRequest": {
+        "properties": {
+          "assigned_agent_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Assigned Agent Id",
+            "description": "Target staff agent UUID within the same org, or null to unassign."
+          }
+        },
+        "type": "object",
+        "title": "TicketAssignRequest",
+        "description": "Payload for manual assignment, reassignment, or unassignment."
+      },
+      "TicketAutoAssignRequest": {
+        "properties": {
+          "strategy": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "round_robin",
+                  "least_loaded"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Strategy",
+            "description": "Override organization routing strategy for this assignment."
+          },
+          "force": {
+            "type": "boolean",
+            "title": "Force",
+            "description": "Allow overwriting an existing assigned_agent_id.",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "TicketAutoAssignRequest",
+        "description": "Optional payload for manual/re-run automatic ticket assignment."
+      },
       "TicketCreate": {
         "properties": {
           "title": {
@@ -4485,6 +5096,19 @@
             ],
             "title": "Customer Id",
             "description": "Target customer UUID. Ignored for customer callers; validated for staff callers."
+          },
+          "assigned_agent_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Assigned Agent Id",
+            "description": "Optional staff assignee UUID (staff callers only). Leave null for auto-assign."
           }
         },
         "type": "object",
@@ -4981,6 +5605,22 @@
           "is_active": {
             "type": "boolean",
             "title": "Is Active"
+          },
+          "is_available": {
+            "type": "boolean",
+            "title": "Is Available",
+            "default": true
+          },
+          "max_active_tickets": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Active Tickets"
           },
           "customer_id": {
             "anyOf": [

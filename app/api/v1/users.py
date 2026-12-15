@@ -18,13 +18,26 @@ from app.core.audit import record_audit_log
 from app.core.database import get_db
 from app.core.dependencies import (
     UserContext,
+    get_current_user,
     invalidate_user_cache,
     require_permission,
 )
 from app.core.security import hash_password
 from app.models.tenant import Role
 from app.models.user import Customer, User
-from app.schemas.user import UserCreate, UserResponse, UserUpdate
+from app.schemas.user import (
+    AgentAvailabilityUpdate,
+    AgentSummaryResponse,
+    UserCreate,
+    UserResponse,
+    UserUpdate,
+)
+from app.services.ticket_assignment_service import (
+    AssignmentForbiddenError,
+    AssignmentNotFoundError,
+    list_eligible_agents,
+    update_my_availability,
+)
 
 router = APIRouter(prefix="/users", tags=["Users"])
 
@@ -39,6 +52,8 @@ def _serialize_user(user: User) -> dict[str, Any]:
         "email": user.email,
         "full_name": user.full_name,
         "is_active": user.is_active,
+        "is_available": user.is_available,
+        "max_active_tickets": user.max_active_tickets,
         "customer_id": user.customer.id if user.customer else None,
         "created_at": user.created_at,
         "updated_at": user.updated_at,
@@ -185,6 +200,56 @@ async def create_user(
     await db.commit()
     created = await _get_org_user_or_404(db, current_user.org_id, new_user.id)
     return _serialize_user(created)
+
+
+@router.get("/agents", response_model=list[AgentSummaryResponse], status_code=status.HTTP_200_OK)
+async def list_assignable_agents(
+    available_only: bool = Query(False, description="When true, include only currently available agents"),
+    current_user: UserContext = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    """List active staff agents in the caller's org along with live active ticket counts."""
+    if not (current_user.has_permission("ticket.read:org") or current_user.has_permission("role.manage")):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Permission denied: missing required permission 'ticket.read:org'",
+        )
+    return await list_eligible_agents(
+        db,
+        org_id=current_user.org_id,
+        available_only=available_only,
+    )
+
+
+@router.patch("/me/availability", response_model=UserResponse, status_code=status.HTTP_200_OK)
+async def patch_my_availability(
+    payload: AgentAvailabilityUpdate,
+    current_user: UserContext = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Allow an authenticated staff agent to toggle availability and max active ticket limit."""
+    if current_user.customer_id is not None or not (
+        current_user.has_permission("ticket.write:org") or current_user.has_permission("ticket.read:org")
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only staff agents can update ticket routing availability",
+        )
+    try:
+        updated = await update_my_availability(
+            db,
+            org_id=current_user.org_id,
+            user_id=current_user.user_id,
+            is_available=payload.is_available,
+            max_active_tickets=payload.max_active_tickets,
+            update_max_active="max_active_tickets" in payload.model_fields_set,
+        )
+    except AssignmentNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except AssignmentForbiddenError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    await invalidate_user_cache(current_user.user_id)
+    return _serialize_user(updated)
 
 
 @router.get("/{user_id}", response_model=UserResponse, status_code=status.HTTP_200_OK)

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -69,6 +69,32 @@ class TicketCreate(BaseModel):
     customer_id: Optional[uuid.UUID] = Field(
         default=None,
         description="Target customer UUID. Ignored for customer callers; validated for staff callers.",
+    )
+    assigned_agent_id: Optional[uuid.UUID] = Field(
+        default=None,
+        description="Optional staff assignee UUID (staff callers only). Leave null for auto-assign.",
+    )
+
+
+class TicketAssignRequest(BaseModel):
+    """Payload for manual assignment, reassignment, or unassignment."""
+
+    assigned_agent_id: Optional[uuid.UUID] = Field(
+        default=None,
+        description="Target staff agent UUID within the same org, or null to unassign.",
+    )
+
+
+class TicketAutoAssignRequest(BaseModel):
+    """Optional payload for manual/re-run automatic ticket assignment."""
+
+    strategy: Optional[Literal["round_robin", "least_loaded"]] = Field(
+        default=None,
+        description="Override organization routing strategy for this assignment.",
+    )
+    force: bool = Field(
+        default=False,
+        description="Allow overwriting an existing assigned_agent_id.",
     )
 
 

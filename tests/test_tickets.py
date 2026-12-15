@@ -11,8 +11,9 @@ from httpx import AsyncClient
 from sqlalchemy import delete
 
 from app.core.database import async_session_factory, set_db_tenant_context
+from app.models.audit import AuditLog
 from app.models.ticket import Ticket
-from tests.conftest import ORG_A_ID
+from tests.conftest import ALICE_USER_ID, BOB_USER_ID, CHARLIE_USER_ID, DAVE_USER_ID, ORG_A_ID
 
 # Charlie's flagship ticket ID from seed.py
 CHARLIE_TICKET_ID = uuid.uuid5(uuid.NAMESPACE_DNS, "ticket-charlie-refund-issue")
@@ -207,3 +208,248 @@ async def test_ticket_message_blocks_sender_type_spoofing_and_protects_first_res
             await set_db_tenant_context(db, ORG_A_ID)
             await db.execute(delete(Ticket).where(Ticket.id == uuid.UUID(ticket_id), Ticket.org_id == ORG_A_ID))
             await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_ticket_manual_assign_claim_filters_and_rbac(
+    client: AsyncClient,
+    alice_headers: dict[str, str],
+    bob_headers: dict[str, str],
+    charlie_headers: dict[str, str],
+) -> None:
+    """Verify PATCH /assign, POST /claim, GET /tickets assignment filters, and audit logging."""
+    created_ids: list[uuid.UUID] = []
+    try:
+        # Disable passive auto-assign first so we get an unassigned ticket cleanly
+        orig_cfg = (await client.get("/api/v1/orgs/routing-settings", headers=alice_headers)).json()
+        put_off = await client.put(
+            "/api/v1/orgs/routing-settings",
+            json={"auto_assign_enabled": False},
+            headers=alice_headers,
+        )
+        assert put_off.status_code == 200
+        assert put_off.json()["auto_assign_enabled"] is False
+
+        create_resp = await client.post(
+            "/api/v1/tickets",
+            json={
+                "title": "Unassigned queue claim test",
+                "description": "Testing unassigned queue filter and atomic self-claim",
+                "category": "Technical",
+                "priority": "medium",
+            },
+            headers=charlie_headers,
+        )
+        assert create_resp.status_code == 201
+        tid = uuid.UUID(create_resp.json()["id"])
+        created_ids.append(tid)
+        assert create_resp.json()["assigned_agent_id"] is None
+
+        # Customer cannot assign or claim
+        assert (
+            await client.patch(
+                f"/api/v1/tickets/{tid}/assign",
+                json={"assigned_agent_id": str(BOB_USER_ID)},
+                headers=charlie_headers,
+            )
+        ).status_code == 403
+        assert (await client.post(f"/api/v1/tickets/{tid}/claim", headers=charlie_headers)).status_code == 403
+
+        # Unassigned filter returns the ticket
+        unassigned_list = (
+            await client.get("/api/v1/tickets", params={"unassigned": True, "limit": 50}, headers=bob_headers)
+        ).json()
+        assert any(t["id"] == str(tid) for t in unassigned_list)
+
+        # Bob claims the unassigned ticket -> transitions open -> in_progress
+        claim_resp = await client.post(f"/api/v1/tickets/{tid}/claim", headers=bob_headers)
+        assert claim_resp.status_code == 200
+        assert claim_resp.json()["assigned_agent_id"] == str(BOB_USER_ID)
+        assert claim_resp.json()["status"] == "in_progress"
+
+        # Second claim (by Alice) fails with 409 CONFLICT
+        second_claim = await client.post(f"/api/v1/tickets/{tid}/claim", headers=alice_headers)
+        assert second_claim.status_code == 409
+
+        # Filter by Bob's assigned_agent_id finds it
+        bobs_tickets = (
+            await client.get(
+                "/api/v1/tickets",
+                params={"assigned_agent_id": str(BOB_USER_ID), "limit": 50},
+                headers=bob_headers,
+            )
+        ).json()
+        assert any(t["id"] == str(tid) for t in bobs_tickets)
+
+        # Validation: cannot assign a customer or cross-org user
+        assert (
+            await client.patch(
+                f"/api/v1/tickets/{tid}/assign",
+                json={"assigned_agent_id": str(CHARLIE_USER_ID)},
+                headers=alice_headers,
+            )
+        ).status_code == 422
+        assert (
+            await client.patch(
+                f"/api/v1/tickets/{tid}/assign",
+                json={"assigned_agent_id": str(DAVE_USER_ID)},
+                headers=alice_headers,
+            )
+        ).status_code == 404
+
+        # Manual unassign -> null, then reassign -> Alice
+        unassign_resp = await client.patch(
+            f"/api/v1/tickets/{tid}/assign",
+            json={"assigned_agent_id": None},
+            headers=alice_headers,
+        )
+        assert unassign_resp.status_code == 200
+        assert unassign_resp.json()["assigned_agent_id"] is None
+
+        assign_resp = await client.patch(
+            f"/api/v1/tickets/{tid}/assign",
+            json={"assigned_agent_id": str(ALICE_USER_ID)},
+            headers=bob_headers,
+        )
+        assert assign_resp.status_code == 200
+        assert assign_resp.json()["assigned_agent_id"] == str(ALICE_USER_ID)
+    finally:
+        await client.put(
+            "/api/v1/orgs/routing-settings",
+            json={
+                "auto_assign_enabled": orig_cfg["auto_assign_enabled"],
+                "strategy": orig_cfg["strategy"],
+                "assign_on_escalation_only": orig_cfg["assign_on_escalation_only"],
+            },
+            headers=alice_headers,
+        )
+        if created_ids:
+            async with async_session_factory() as db:
+                await set_db_tenant_context(db, ORG_A_ID)
+                await db.execute(
+                    delete(AuditLog).where(
+                        AuditLog.org_id == ORG_A_ID,
+                        AuditLog.resource_id.in_(created_ids),
+                    )
+                )
+                await db.execute(delete(Ticket).where(Ticket.id.in_(created_ids), Ticket.org_id == ORG_A_ID))
+                await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_round_robin_auto_assign_agents_and_availability(
+    client: AsyncClient,
+    alice_headers: dict[str, str],
+    bob_headers: dict[str, str],
+    charlie_headers: dict[str, str],
+) -> None:
+    """Verify GET /users/agents, availability toggling, and round-robin / least-loaded auto-assign."""
+    created_ids: list[uuid.UUID] = []
+    try:
+        # Customer cannot access agents list, routing settings, or staff availability
+        assert (await client.get("/api/v1/users/agents", headers=charlie_headers)).status_code == 403
+        assert (await client.get("/api/v1/orgs/routing-settings", headers=charlie_headers)).status_code == 403
+        assert (
+            await client.patch(
+                "/api/v1/users/me/availability",
+                json={"is_available": False},
+                headers=charlie_headers,
+            )
+        ).status_code == 403
+        assert (
+            await client.put(
+                "/api/v1/orgs/routing-settings",
+                json={"strategy": "least_loaded"},
+                headers=bob_headers,
+            )
+        ).status_code == 403
+
+        agents = (await client.get("/api/v1/users/agents", headers=bob_headers)).json()
+        agent_ids = {a["id"] for a in agents}
+        assert str(ALICE_USER_ID) in agent_ids
+        assert str(BOB_USER_ID) in agent_ids
+        assert str(CHARLIE_USER_ID) not in agent_ids
+
+        # Enable round-robin auto-assign
+        await client.put(
+            "/api/v1/orgs/routing-settings",
+            json={
+                "auto_assign_enabled": True,
+                "strategy": "round_robin",
+                "assign_on_escalation_only": False,
+            },
+            headers=alice_headers,
+        )
+
+        # Create 2 tickets; round-robin assigns them to different agents
+        r1 = await client.post(
+            "/api/v1/tickets",
+            json={
+                "title": "Auto-route RR ticket 1",
+                "description": "Verifying round-robin cursor rotation #1",
+                "category": "Billing",
+            },
+            headers=charlie_headers,
+        )
+        r2 = await client.post(
+            "/api/v1/tickets",
+            json={
+                "title": "Auto-route RR ticket 2",
+                "description": "Verifying round-robin cursor rotation #2",
+                "category": "Billing",
+            },
+            headers=charlie_headers,
+        )
+        assert r1.status_code == 201 and r2.status_code == 201
+        t1, t2 = r1.json(), r2.json()
+        created_ids.extend([uuid.UUID(t1["id"]), uuid.UUID(t2["id"])])
+        assert t1["assigned_agent_id"] in {str(ALICE_USER_ID), str(BOB_USER_ID)}
+        assert t2["assigned_agent_id"] in {str(ALICE_USER_ID), str(BOB_USER_ID)}
+        assert t1["assigned_agent_id"] != t2["assigned_agent_id"]
+
+        # Re-running auto-assign without force fails 409 CONFLICT
+        conflict_resp = await client.post(f"/api/v1/tickets/{t1['id']}/auto-assign", headers=bob_headers)
+        assert conflict_resp.status_code == 409
+
+        # Mark Alice unavailable; forced auto-assign must route to Bob
+        avail_resp = await client.patch(
+            "/api/v1/users/me/availability",
+            json={"is_available": False},
+            headers=alice_headers,
+        )
+        assert avail_resp.status_code == 200
+        assert avail_resp.json()["is_available"] is False
+
+        force_resp = await client.post(
+            f"/api/v1/tickets/{t1['id']}/auto-assign",
+            json={"strategy": "least_loaded", "force": True},
+            headers=bob_headers,
+        )
+        assert force_resp.status_code == 200
+        assert force_resp.json()["assigned_agent_id"] == str(BOB_USER_ID)
+    finally:
+        await client.patch(
+            "/api/v1/users/me/availability",
+            json={"is_available": True},
+            headers=alice_headers,
+        )
+        await client.put(
+            "/api/v1/orgs/routing-settings",
+            json={
+                "auto_assign_enabled": True,
+                "strategy": "round_robin",
+                "assign_on_escalation_only": False,
+            },
+            headers=alice_headers,
+        )
+        if created_ids:
+            async with async_session_factory() as db:
+                await set_db_tenant_context(db, ORG_A_ID)
+                await db.execute(
+                    delete(AuditLog).where(
+                        AuditLog.org_id == ORG_A_ID,
+                        AuditLog.resource_id.in_(created_ids),
+                    )
+                )
+                await db.execute(delete(Ticket).where(Ticket.id.in_(created_ids), Ticket.org_id == ORG_A_ID))
+                await db.commit()

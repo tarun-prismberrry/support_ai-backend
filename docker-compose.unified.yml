@@ -1,0 +1,172 @@
+# Unified Multi-Service Docker Compose Stack (v4.1)
+# Orchestrates Redis, Backend, MCP Server, Orchestrator API + Worker, and Next.js Frontend
+# using each service's .env for AWS RDS credentials, LLM keys, and shared HMAC secret.
+#
+# Run from /home/tarun/Desktop/agentic-backend:
+#   docker compose -f docker-compose.unified.yml up --build -d
+
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: support_ai_redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - unified_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: support_ai_backend
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      - HOST=0.0.0.0
+      - PORT=8000
+      - REDIS_URL=redis://redis:6379/0
+      - ORCHESTRATOR_INTERNAL_URL=http://orchestrator-api:8003
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health/ready"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 15s
+
+  mcp-server:
+    build:
+      context: ../mcp-server
+      dockerfile: Dockerfile
+    container_name: support_ai_mcp_server
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    env_file:
+      - ../mcp-server/.env
+    environment:
+      - ENVIRONMENT=production
+      - MCP_TRANSPORT=streamable-http
+      - MCP_HOST=0.0.0.0
+      - MCP_PORT=8001
+      - MCP_ALLOWED_HOSTS=localhost:*,127.0.0.1:*,mcp-server:*
+      - MCP_ALLOWED_ORIGINS=http://localhost,http://localhost:*,http://127.0.0.1,http://127.0.0.1:*,http://mcp-server,http://mcp-server:*
+      - BACKEND_URL=http://backend:8000
+    ports:
+      - "8001:8001"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import socket; s = socket.create_connection(('127.0.0.1', 8001), 2); s.close()",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  orchestrator-api:
+    build:
+      context: ../support-agent-orchestrator
+      dockerfile: Dockerfile
+    container_name: support_ai_orchestrator_api
+    restart: unless-stopped
+    command:
+      [
+        "uvicorn",
+        "support_agent_orchestrator.api.app:app",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8003",
+      ]
+    depends_on:
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+      mcp-server:
+        condition: service_healthy
+    env_file:
+      - ../support-agent-orchestrator/.env
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - MCP_TRANSPORT=streamable_http
+      - MCP_BASE_URL=http://mcp-server:8001/mcp
+      - BACKEND_BASE_URL=http://backend:8000/api/v1
+    ports:
+      - "8003:8003"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8003/health/ready"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+
+  orchestrator-worker:
+    build:
+      context: ../support-agent-orchestrator
+      dockerfile: Dockerfile
+    container_name: support_ai_orchestrator_worker
+    restart: unless-stopped
+    command: ["python", "-m", "support_agent_orchestrator.worker"]
+    depends_on:
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+      mcp-server:
+        condition: service_healthy
+    env_file:
+      - ../support-agent-orchestrator/.env
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - MCP_TRANSPORT=streamable_http
+      - MCP_BASE_URL=http://mcp-server:8001/mcp
+      - BACKEND_BASE_URL=http://backend:8000/api/v1
+
+  frontend:
+    build:
+      context: ../agentic-frontend
+      dockerfile: Dockerfile
+      args:
+        BACKEND_INTERNAL_URL: http://backend:8000
+    container_name: support_ai_frontend
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      - BACKEND_INTERNAL_URL=http://backend:8000
+    ports:
+      - "3000:3000"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+volumes:
+  unified_redis_data:

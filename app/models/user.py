@@ -6,7 +6,7 @@ Defines User (authentication, credentials, roles) and Customer (business profile
 import uuid
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import Boolean, ForeignKey, Integer, String, UniqueConstraint
+from sqlalchemy import Boolean, CheckConstraint, ForeignKey, Integer, String, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -43,10 +43,16 @@ class User(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     hashed_password: Mapped[str] = mapped_column(String(255), nullable=False)
     full_name: Mapped[str] = mapped_column(String(255), nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    is_available: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    max_active_tickets: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
 
     # Unique email per organization
     __table_args__ = (
         UniqueConstraint("org_id", "email", name="uq_org_user_email"),
+        CheckConstraint(
+            "max_active_tickets IS NULL OR max_active_tickets >= 1",
+            name="ck_users_max_active_tickets_positive",
+        ),
     )
 
     # Relationships

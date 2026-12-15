@@ -169,6 +169,7 @@ async def seed_database() -> None:
             ("kb.read:internal_staff", "Read Internal Staff KB", "kb", "Access tier for internal staff knowledge base articles"),
             ("kb.read:admin_only", "Read Admin KB", "kb", "Access tier for administrative knowledge base articles"),
             ("role.manage", "Manage Roles & Permissions", "roles", "Create, edit, and assign custom tenant roles"),
+            ("org.settings:write", "Manage Organization Routing Settings", "admin", "Configure ticket auto-assignment and routing strategy"),
         ]
 
         # Query existing permissions or insert missing

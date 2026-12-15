@@ -7,7 +7,14 @@ from app.models.audit import AuditLog
 from app.models.base import TimestampMixin, UUIDPrimaryKeyMixin
 from app.models.billing import Invoice
 from app.models.rag import KnowledgeBaseArticle
-from app.models.tenant import Organization, Permission, Role, RolePermission
+from app.models.tenant import (
+    Organization,
+    OrgRoutingSettings,
+    OrgRoutingState,
+    Permission,
+    Role,
+    RolePermission,
+)
 from app.models.ticket import Ticket, TicketMessage, TicketNote
 from app.models.user import Customer, User
 
@@ -15,6 +22,8 @@ __all__ = [
     "UUIDPrimaryKeyMixin",
     "TimestampMixin",
     "Organization",
+    "OrgRoutingSettings",
+    "OrgRoutingState",
     "Role",
     "Permission",
     "RolePermission",
