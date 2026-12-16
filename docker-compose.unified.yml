@@ -67,6 +67,8 @@ services:
       - BACKEND_URL=http://backend:8000
     ports:
       - "8001:8001"
+    volumes:
+      - ../mcp-server/global-bundle.pem:/app/global-bundle.pem:ro
     healthcheck:
       test:
         [
