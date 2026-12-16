@@ -289,6 +289,111 @@ async def _find_db_idempotent_refund(
     )
 
 
+async def _validate_hitl_correlation_before_commit(
+    *,
+    org_id: uuid.UUID,
+    invoice_id: uuid.UUID,
+    amount: Decimal,
+    decision: str,
+    job_id: Optional[uuid.UUID],
+    execution_id: Optional[uuid.UUID],
+    thread_id: Optional[uuid.UUID],
+    mode: Optional[str],
+) -> None:
+    """
+    Validate HITL decision correlation BEFORE acquiring single-use locks or committing audit logs.
+    Prevents mismatched invoice/execution/org/amount requests from permanently consuming an
+    execution's approval opportunity.
+    """
+    if job_id is not None:
+        try:
+            redis_client = get_redis_client()
+            raw_ctx = await redis_client.get(f"hitl:job_ctx:{job_id}")
+        except Exception as exc:
+            raise BillingUnavailableError("HITL decision coordination store unavailable") from exc
+
+        if raw_ctx is not None:
+            raw_text = raw_ctx.decode("utf-8") if isinstance(raw_ctx, bytes) else raw_ctx
+            try:
+                job_ctx = json.loads(raw_text)
+            except (TypeError, json.JSONDecodeError) as exc:
+                raise BillingConflictError("Corrupted HITL job correlation metadata") from exc
+
+            if not isinstance(job_ctx, dict):
+                raise BillingConflictError("Invalid HITL job correlation metadata")
+
+            if job_ctx.get("org_id") != str(org_id):
+                raise BillingConflictError("HITL decision does not match paused execution context")
+            if execution_id is not None and job_ctx.get("execution_id") != str(execution_id):
+                raise BillingConflictError("HITL decision does not match paused execution context")
+            if thread_id is not None and job_ctx.get("thread_id") != str(thread_id):
+                raise BillingConflictError("HITL decision does not match paused execution context")
+            stored_invoice = job_ctx.get("invoice_id")
+            if stored_invoice and stored_invoice != str(invoice_id):
+                raise BillingConflictError("HITL decision does not match paused execution context")
+            raw_amount = job_ctx.get("amount")
+            try:
+                stored_amount = Decimal(str(raw_amount).strip())
+            except Exception as exc:
+                raise BillingConflictError("Malformed stored amount in HITL job correlation") from exc
+            if not stored_amount.is_finite() or stored_amount != amount:
+                raise BillingConflictError("HITL decision does not match paused execution context")
+            stored_mode = job_ctx.get("mode")
+            if mode is not None and stored_mode is not None and stored_mode != mode:
+                raise BillingConflictError("HITL decision does not match paused execution context")
+
+    if settings.ORCHESTRATOR_INTERNAL_URL and (job_id is not None or execution_id is not None):
+        validate_path = "/internal/hitl/validate"
+        validate_url = f"{settings.ORCHESTRATOR_INTERNAL_URL.rstrip('/')}{validate_path}"
+        body_payload = {
+            "decision": decision,
+            "invoice_id": str(invoice_id),
+            "amount": str(amount),
+            "org_id": str(org_id),
+            "job_id": str(job_id) if job_id else None,
+            "execution_id": str(execution_id) if execution_id else None,
+            "thread_id": str(thread_id) if thread_id else None,
+            "mode": mode,
+        }
+        raw_body = json.dumps(body_payload).encode("utf-8")
+        signed_headers = {
+            "Content-Type": "application/json",
+            **sign_internal_headers(
+                service_id="agentic-backend",
+                method="POST",
+                path=validate_path,
+                body=raw_body,
+            ),
+        }
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.post(
+                    validate_url,
+                    content=raw_body,
+                    headers=signed_headers,
+                )
+        except Exception as exc:
+            raise BillingUnavailableError(
+                "Orchestrator HITL validation service unavailable"
+            ) from exc
+
+        if resp.status_code in (404, 409, 422):
+            raise BillingConflictError("HITL decision does not match paused execution context")
+        if resp.status_code >= 500:
+            raise BillingUnavailableError("Orchestrator HITL validation service unavailable")
+
+
+async def _release_hitl_decision_lock(lock_key: Optional[str]) -> None:
+    """Best-effort cleanup of a claimed Redis HITL single-use lock after failed commit/dispatch."""
+    if not lock_key:
+        return
+    try:
+        redis_client = get_redis_client()
+        await redis_client.delete(lock_key)
+    except Exception:
+        pass
+
+
 async def _ensure_single_use_hitl_decision(
     db: AsyncSession,
     *,
@@ -298,7 +403,7 @@ async def _ensure_single_use_hitl_decision(
     job_id: Optional[uuid.UUID],
     execution_id: Optional[uuid.UUID],
     thread_id: Optional[uuid.UUID],
-) -> None:
+) -> Optional[str]:
     """
     Fail-closed single-use enforcement for paused Orchestrator HITL decisions.
     Supports execution_id, job_id, and thread_id-only requests and serializes
@@ -317,7 +422,7 @@ async def _ensure_single_use_hitl_decision(
             )
         )
     if not filters:
-        return
+        return None
 
     scope_key = str(execution_id or job_id or f"{invoice_id}:{thread_id}")
     k1, k2 = _advisory_lock_keys("hitl", f"{org_id}:{scope_key}")
@@ -331,10 +436,11 @@ async def _ensure_single_use_hitl_decision(
     if (await db.execute(existing_stmt)).scalar_one_or_none():
         raise BillingConflictError("HITL decision already recorded for this paused execution")
 
+    lock_key = f"{HITL_DECISION_LOCK_PREFIX}{org_id}:{scope_key}"
     try:
         redis_client = get_redis_client()
         claimed = await redis_client.set(
-            f"{HITL_DECISION_LOCK_PREFIX}{org_id}:{scope_key}",
+            lock_key,
             str(decision_id),
             nx=True,
             ex=IDEMPOTENCY_CACHE_TTL_SECONDS,
@@ -344,6 +450,7 @@ async def _ensure_single_use_hitl_decision(
 
     if not claimed:
         raise BillingConflictError("HITL decision already recorded for this paused execution")
+    return lock_key
 
 
 async def _dispatch_hitl_decision(payload: dict[str, Any]) -> bool:
@@ -503,7 +610,20 @@ async def approve_refund(
     decision_id = uuid.uuid4() if has_orchestrator_ctx else None
 
     if decision_id is not None:
-        await _ensure_single_use_hitl_decision(
+        await _validate_hitl_correlation_before_commit(
+            org_id=org_id,
+            invoice_id=invoice.id,
+            amount=payload.amount,
+            decision="approved",
+            job_id=payload.job_id,
+            execution_id=payload.execution_id,
+            thread_id=payload.thread_id,
+            mode=payload.mode,
+        )
+
+    lock_key: Optional[str] = None
+    if decision_id is not None:
+        lock_key = await _ensure_single_use_hitl_decision(
             db,
             org_id=org_id,
             invoice_id=invoice.id,
@@ -551,9 +671,10 @@ async def approve_refund(
         details=audit_details,
     )
     try:
-        await db.commit()
+        await db.flush()
     except IntegrityError as exc:
         await db.rollback()
+        await _release_hitl_decision_lock(lock_key)
         raise BillingConflictError("HITL decision already recorded for this paused execution") from exc
 
     resume_dispatched = False
@@ -574,8 +695,21 @@ async def approve_refund(
                 "thread_id": str(payload.thread_id) if payload.thread_id else None,
                 "mode": payload.mode,
                 "decided_at": datetime.now(timezone.utc).isoformat(),
+                "expires_at": expires_at,
             }
         )
+        if not resume_dispatched:
+            await db.rollback()
+            await _release_hitl_decision_lock(lock_key)
+            raise BillingUnavailableError("Failed to dispatch HITL decision to Orchestrator")
+
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        if not resume_dispatched:
+            await _release_hitl_decision_lock(lock_key)
+        raise BillingConflictError("HITL decision already recorded for this paused execution") from exc
 
     return ApproveRefundResponse(
         invoice_id=invoice.id,
@@ -609,8 +743,23 @@ async def reject_refund(
     if not invoice:
         raise BillingNotFoundError("Invoice not found")
 
+    has_orchestrator_ctx = any(
+        v is not None for v in (payload.job_id, payload.execution_id, payload.thread_id)
+    )
+    if has_orchestrator_ctx:
+        await _validate_hitl_correlation_before_commit(
+            org_id=org_id,
+            invoice_id=invoice.id,
+            amount=payload.amount,
+            decision="rejected",
+            job_id=payload.job_id,
+            execution_id=payload.execution_id,
+            thread_id=payload.thread_id,
+            mode=payload.mode,
+        )
+
     decision_id = uuid.uuid4()
-    await _ensure_single_use_hitl_decision(
+    lock_key = await _ensure_single_use_hitl_decision(
         db,
         org_id=org_id,
         invoice_id=invoice.id,
@@ -639,14 +788,12 @@ async def reject_refund(
         },
     )
     try:
-        await db.commit()
+        await db.flush()
     except IntegrityError as exc:
         await db.rollback()
+        await _release_hitl_decision_lock(lock_key)
         raise BillingConflictError("HITL decision already recorded for this paused execution") from exc
 
-    has_orchestrator_ctx = any(
-        v is not None for v in (payload.job_id, payload.execution_id, payload.thread_id)
-    )
     resume_dispatched = False
     if has_orchestrator_ctx:
         resume_dispatched = await _dispatch_hitl_decision(
@@ -666,6 +813,18 @@ async def reject_refund(
                 "decided_at": datetime.now(timezone.utc).isoformat(),
             }
         )
+        if not resume_dispatched:
+            await db.rollback()
+            await _release_hitl_decision_lock(lock_key)
+            raise BillingUnavailableError("Failed to dispatch HITL rejection to Orchestrator")
+
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        if not resume_dispatched:
+            await _release_hitl_decision_lock(lock_key)
+        raise BillingConflictError("HITL decision already recorded for this paused execution") from exc
 
     return RejectRefundResponse(
         invoice_id=invoice.id,
