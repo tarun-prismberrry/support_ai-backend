@@ -218,9 +218,15 @@ async def upload_pdf_document(
     document_id: Optional[uuid.UUID] = None,
 ) -> RagIngestionJobResponse:
     """Sign raw multipart bytes and forward PDF upload to RAG `POST /v1/ingestion/documents`."""
-    fields: dict[str, str] = {"access_level": access_level}
-    if title and title.strip():
-        fields["title"] = title.strip()
+    resolved_title = (
+        title.strip()
+        if title and title.strip()
+        else (Path(filename or "document.pdf").stem.strip() or "Untitled Document")
+    )
+    fields: dict[str, str] = {
+        "access_level": access_level,
+        "title": resolved_title[:255],
+    }
     if document_id is not None:
         fields["document_id"] = str(document_id)
 
@@ -240,6 +246,41 @@ async def upload_pdf_document(
     return RagIngestionJobResponse.model_validate(resp.json())
 
 
+def _map_rag_document_status(item: dict[str, Any]) -> RagDocumentStatusResponse:
+    """Normalize RAG DocumentStatusResponse (`items`/`active_chunk_count`) to Backend contract."""
+    latest_job = item.get("latest_job") if isinstance(item.get("latest_job"), dict) else {}
+    chunk_count = (
+        item["chunk_count"]
+        if item.get("chunk_count") is not None
+        else item.get("active_chunk_count", 0)
+    )
+    status = (
+        item.get("status")
+        or latest_job.get("status")
+        or ("indexed" if item.get("exists_in_index") else "pending")
+    )
+    title = item.get("title") or latest_job.get("title") or "Untitled Document"
+    access_level = item.get("access_level") or latest_job.get("access_level") or "public"
+    created_at = item.get("created_at") or latest_job.get("created_at")
+    updated_at = (
+        item.get("updated_at")
+        or latest_job.get("completed_at")
+        or latest_job.get("started_at")
+    )
+    return RagDocumentStatusResponse.model_validate(
+        {
+            "document_id": item["document_id"],
+            "org_id": item["org_id"],
+            "title": title,
+            "access_level": access_level,
+            "status": status,
+            "chunk_count": int(chunk_count or 0),
+            "created_at": created_at,
+            "updated_at": updated_at,
+        }
+    )
+
+
 async def get_ingestion_job_status(
     *,
     current_user: UserContext,
@@ -251,7 +292,15 @@ async def get_ingestion_job_status(
         f"/v1/ingestion/jobs/{job_id}",
         current_user=current_user,
     )
-    return RagJobStatusResponse.model_validate(resp.json())
+    data = resp.json()
+    if isinstance(data, dict):
+        if data.get("chunks_created") is None and data.get("chunk_count") is not None:
+            data = {**data, "chunks_created": data["chunk_count"]}
+        if data.get("updated_at") is None:
+            fallback_updated = data.get("completed_at") or data.get("started_at")
+            if fallback_updated is not None:
+                data = {**data, "updated_at": fallback_updated}
+    return RagJobStatusResponse.model_validate(data)
 
 
 async def get_document_status(
@@ -265,7 +314,10 @@ async def get_document_status(
         f"/v1/ingestion/documents/{document_id}",
         current_user=current_user,
     )
-    return RagDocumentStatusResponse.model_validate(resp.json())
+    data = resp.json()
+    if not isinstance(data, dict):
+        raise RagUnavailableError("Invalid document status payload returned by RAG")
+    return _map_rag_document_status(data)
 
 
 async def list_rag_documents(
@@ -286,10 +338,12 @@ async def list_rag_documents(
         params=params,
     )
     body = resp.json()
-    raw_items = body.get("documents", body) if isinstance(body, dict) else body
+    raw_items = (
+        body.get("items", body.get("documents", body)) if isinstance(body, dict) else body
+    )
     if not isinstance(raw_items, list):
         raise RagUnavailableError("Invalid document list payload returned by RAG")
-    return [RagDocumentStatusResponse.model_validate(item) for item in raw_items]
+    return [_map_rag_document_status(item) for item in raw_items if isinstance(item, dict)]
 
 
 async def delete_rag_document(
@@ -303,7 +357,11 @@ async def delete_rag_document(
         f"/v1/ingestion/documents/{document_id}",
         current_user=current_user,
     )
-    return RagDeleteDocumentResponse.model_validate(resp.json())
+    data = resp.json()
+    if isinstance(data, dict) and data.get("chunks_deleted") is None:
+        if data.get("deleted_chunks") is not None:
+            data = {**data, "chunks_deleted": data["deleted_chunks"]}
+    return RagDeleteDocumentResponse.model_validate(data)
 
 
 async def retrieve_kb_via_rag(
@@ -318,12 +376,6 @@ async def retrieve_kb_via_rag(
         "query": (payload.query or "").strip(),
         "limit": payload.limit,
     }
-    if payload.access_level is not None:
-        req_body["access_level"] = payload.access_level
-    if payload.min_similarity is not None:
-        req_body["min_similarity"] = payload.min_similarity
-    if payload.sibling_window:
-        req_body["sibling_window"] = payload.sibling_window
 
     raw_body = json.dumps(req_body, separators=(",", ":")).encode("utf-8")
     extra: dict[str, str] = {"X-Authorized-Tiers": ",".join(allowed_tiers)}
@@ -348,6 +400,9 @@ async def retrieve_kb_via_rag(
         tier = str(row.get("access_level") or "")
         if tier not in allowed_set:
             continue
+        score = float(row["similarity_score"]) if row.get("similarity_score") is not None else None
+        if payload.min_similarity is not None and score is not None and score < payload.min_similarity:
+            continue
         doc_uuid = uuid.UUID(str(row["document_id"]))
         chunk_idx = int(row.get("chunk_index", 0))
         row_id = (
@@ -363,9 +418,7 @@ async def retrieve_kb_via_rag(
                 title=str(row["title"]),
                 content=str(row["content"]),
                 access_level=tier,
-                similarity_score=(
-                    float(row["similarity_score"]) if row.get("similarity_score") is not None else None
-                ),
+                similarity_score=score,
                 is_sibling=bool(row.get("is_sibling", False)),
             )
         )

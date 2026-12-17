@@ -30,6 +30,8 @@ services:
     depends_on:
       redis:
         condition: service_healthy
+      rag-api:
+        condition: service_healthy
     env_file:
       - .env
     environment:
@@ -37,6 +39,7 @@ services:
       - PORT=8000
       - REDIS_URL=redis://redis:6379/0
       - ORCHESTRATOR_INTERNAL_URL=http://orchestrator-api:8003
+      - RAG_SERVICE_URL=http://rag-api:8004
       - LOCAL_DATABASE_URL=postgresql+asyncpg://app_user:app_pass@host.docker.internal:5433/support_ai_db
       - LOCAL_DATABASE_ADMIN_URL=postgresql+asyncpg://postgres:postgres@host.docker.internal:5433/support_ai_db
     extra_hosts:
@@ -111,6 +114,8 @@ services:
         condition: service_healthy
       mcp-server:
         condition: service_healthy
+      rag-api:
+        condition: service_healthy
     env_file:
       - ../support-agent-orchestrator/.env
     environment:
@@ -118,6 +123,7 @@ services:
       - MCP_TRANSPORT=streamable_http
       - MCP_BASE_URL=http://mcp-server:8001/mcp
       - BACKEND_BASE_URL=http://backend:8000/api/v1
+      - RAG_BASE_URL=http://rag-api:8004
       - LOCAL_DATABASE_URL=postgresql+asyncpg://orchestrator_user:orchestrator_pass@host.docker.internal:5433/orchestrator_db
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -144,6 +150,8 @@ services:
         condition: service_healthy
       mcp-server:
         condition: service_healthy
+      rag-api:
+        condition: service_healthy
     env_file:
       - ../support-agent-orchestrator/.env
     environment:
@@ -151,6 +159,7 @@ services:
       - MCP_TRANSPORT=streamable_http
       - MCP_BASE_URL=http://mcp-server:8001/mcp
       - BACKEND_BASE_URL=http://backend:8000/api/v1
+      - RAG_BASE_URL=http://rag-api:8004
       - LOCAL_DATABASE_URL=postgresql+asyncpg://orchestrator_user:orchestrator_pass@host.docker.internal:5433/orchestrator_db
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -183,5 +192,89 @@ services:
       retries: 5
       start_period: 15s
 
+  rag-postgres:
+    image: pgvector/pgvector:pg16
+    container_name: support_ai_rag_postgres
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=rag_ingestion_db
+    ports:
+      - "5435:5432"
+    volumes:
+      - unified_rag_pgdata:/var/lib/postgresql/data
+      - ../Rag-pipeline-customer-support/docker/init-ingestion-db.sql:/docker-entrypoint-initdb.d/init-ingestion-db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d rag_ingestion_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  rag-api:
+    build:
+      context: ../Rag-pipeline-customer-support
+      dockerfile: Dockerfile
+    container_name: support_ai_rag_api
+    restart: unless-stopped
+    depends_on:
+      rag-postgres:
+        condition: service_healthy
+    env_file:
+      - ../Rag-pipeline-customer-support/.env
+    environment:
+      - RAG_API_HOST=0.0.0.0
+      - RAG_API_PORT=8004
+      - RAG_INGESTION_POSTGRES_HOST=rag-postgres
+      - RAG_INGESTION_POSTGRES_PORT=5432
+      - RAG_INGESTION_DATABASE_URL=postgresql://postgres:postgres@rag-postgres:5432/rag_ingestion_db
+      - RAG_INGESTION_STAGING_DIR=/app/var/rag_ingestion_staging
+      - RAG_INGESTION_LOCAL_FILES_ONLY=false
+      - RAG_RERANKER_LOCAL_FILES_ONLY=false
+      - HF_HOME=/home/appuser/.cache/huggingface
+    volumes:
+      - rag_ingestion_staging:/app/var/rag_ingestion_staging
+      - rag_hf_cache:/home/appuser/.cache/huggingface
+    ports:
+      - "8004:8004"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8004/health/ready"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 120s
+
+  rag-worker:
+    build:
+      context: ../Rag-pipeline-customer-support
+      dockerfile: Dockerfile
+    container_name: support_ai_rag_worker
+    restart: unless-stopped
+    command: ["python", "-m", "src.rag.ingestion.worker"]
+    depends_on:
+      rag-postgres:
+        condition: service_healthy
+      rag-api:
+        condition: service_healthy
+    env_file:
+      - ../Rag-pipeline-customer-support/.env
+    environment:
+      - RAG_INGESTION_POSTGRES_HOST=rag-postgres
+      - RAG_INGESTION_POSTGRES_PORT=5432
+      - RAG_INGESTION_DATABASE_URL=postgresql://postgres:postgres@rag-postgres:5432/rag_ingestion_db
+      - RAG_INGESTION_STAGING_DIR=/app/var/rag_ingestion_staging
+      - RAG_INGESTION_LOCAL_FILES_ONLY=false
+      - RAG_RERANKER_LOCAL_FILES_ONLY=false
+      - HF_HOME=/home/appuser/.cache/huggingface
+      - RAG_API_SERVICE_TOKEN=
+      - RAG_API_INTERNAL_SERVICE_KEY=
+      - INTERNAL_SERVICE_KEY=
+    volumes:
+      - rag_ingestion_staging:/app/var/rag_ingestion_staging
+      - rag_hf_cache:/home/appuser/.cache/huggingface
+
 volumes:
   unified_redis_data:
+  unified_rag_pgdata:
+  rag_ingestion_staging:
+  rag_hf_cache:
