@@ -1,11 +1,31 @@
 # Unified Multi-Service Docker Compose Stack (v4.1)
-# Orchestrates Redis, Backend, MCP Server, Orchestrator API + Worker, and Next.js Frontend
-# using each service's .env for AWS RDS credentials, LLM keys, and shared HMAC secret.
+# Orchestrates PostgreSQL (support_ai_db + orchestrator_db), Redis, RAG DB/API/Worker,
+# Backend, MCP Server, Orchestrator Migrate + API + Worker, and Next.js Frontend
+# using each service's .env (USE_RDS=true for AWS RDS, USE_RDS=false for local postgres).
 #
-# Run from /home/tarun/Desktop/agentic-backend:
-#   docker compose -f docker-compose.unified.yml up --build -d
+# Run from /home/tarun/Desktop/mitran da agent/agentic-backend:
+#   docker compose -f docker-compose.unified.yml up --build -d --wait
 
 services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: support_ai_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: support_ai_db
+    ports:
+      - "${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./docker/init-db.sh:/docker-entrypoint-initdb.d/init-db.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d support_ai_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
   redis:
     image: redis:7-alpine
     container_name: support_ai_redis
@@ -28,6 +48,8 @@ services:
     container_name: support_ai_backend
     restart: unless-stopped
     depends_on:
+      postgres:
+        condition: service_healthy
       redis:
         condition: service_healthy
       rag-api:
@@ -40,8 +62,8 @@ services:
       - REDIS_URL=redis://redis:6379/0
       - ORCHESTRATOR_INTERNAL_URL=http://orchestrator-api:8003
       - RAG_SERVICE_URL=http://rag-api:8004
-      - LOCAL_DATABASE_URL=postgresql+asyncpg://app_user:app_pass@host.docker.internal:5433/support_ai_db
-      - LOCAL_DATABASE_ADMIN_URL=postgresql+asyncpg://postgres:postgres@host.docker.internal:5433/support_ai_db
+      - LOCAL_DATABASE_URL=postgresql+asyncpg://app_user:app_pass@postgres:5432/support_ai_db
+      - LOCAL_DATABASE_ADMIN_URL=postgresql+asyncpg://postgres:postgres@postgres:5432/support_ai_db
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
@@ -60,6 +82,8 @@ services:
     container_name: support_ai_mcp_server
     restart: unless-stopped
     depends_on:
+      postgres:
+        condition: service_healthy
       backend:
         condition: service_healthy
     env_file:
@@ -72,7 +96,7 @@ services:
       - MCP_ALLOWED_HOSTS=localhost:*,127.0.0.1:*,mcp-server:*
       - MCP_ALLOWED_ORIGINS=http://localhost,http://localhost:*,http://127.0.0.1,http://127.0.0.1:*,http://mcp-server,http://mcp-server:*
       - BACKEND_URL=http://backend:8000
-      - LOCAL_DATABASE_URL=postgresql://app_user:app_pass@host.docker.internal:5433/support_ai_db?sslmode=disable
+      - LOCAL_DATABASE_URL=postgresql://app_user:app_pass@postgres:5432/support_ai_db?sslmode=disable
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
@@ -92,6 +116,24 @@ services:
       retries: 5
       start_period: 10s
 
+  orchestrator-migrate:
+    build:
+      context: ../support-agent-orchestrator
+      dockerfile: Dockerfile
+    container_name: support_ai_orchestrator_migrate
+    restart: "no"
+    command: ["python", "-m", "alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - ../support-agent-orchestrator/.env
+    environment:
+      - LOCAL_DATABASE_URL=postgresql+asyncpg://orchestrator_user:orchestrator_pass@postgres:5432/orchestrator_db
+      - LOCAL_AGENT_MIGRATION_DATABASE_URL=postgresql+asyncpg://orchestrator_user:orchestrator_pass@postgres:5432/orchestrator_db
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
   orchestrator-api:
     build:
       context: ../support-agent-orchestrator
@@ -108,6 +150,10 @@ services:
         "8003",
       ]
     depends_on:
+      postgres:
+        condition: service_healthy
+      orchestrator-migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
       backend:
@@ -124,7 +170,7 @@ services:
       - MCP_BASE_URL=http://mcp-server:8001/mcp
       - BACKEND_BASE_URL=http://backend:8000/api/v1
       - RAG_BASE_URL=http://rag-api:8004
-      - LOCAL_DATABASE_URL=postgresql+asyncpg://orchestrator_user:orchestrator_pass@host.docker.internal:5433/orchestrator_db
+      - LOCAL_DATABASE_URL=postgresql+asyncpg://orchestrator_user:orchestrator_pass@postgres:5432/orchestrator_db
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
@@ -144,6 +190,10 @@ services:
     restart: unless-stopped
     command: ["python", "-m", "support_agent_orchestrator.worker"]
     depends_on:
+      postgres:
+        condition: service_healthy
+      orchestrator-migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
       backend:
@@ -160,7 +210,7 @@ services:
       - MCP_BASE_URL=http://mcp-server:8001/mcp
       - BACKEND_BASE_URL=http://backend:8000/api/v1
       - RAG_BASE_URL=http://rag-api:8004
-      - LOCAL_DATABASE_URL=postgresql+asyncpg://orchestrator_user:orchestrator_pass@host.docker.internal:5433/orchestrator_db
+      - LOCAL_DATABASE_URL=postgresql+asyncpg://orchestrator_user:orchestrator_pass@postgres:5432/orchestrator_db
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
@@ -274,6 +324,7 @@ services:
       - rag_hf_cache:/home/appuser/.cache/huggingface
 
 volumes:
+  postgres_data:
   unified_redis_data:
   unified_rag_pgdata:
   rag_ingestion_staging:
