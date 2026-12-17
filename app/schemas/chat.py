@@ -61,6 +61,7 @@ class ChatConversationSummary(BaseModel):
     conversation_id: str
     thread_id: uuid.UUID
     mode: ChatMode
+    ticket_id: Optional[uuid.UUID] = None
     title: str
     message_count: int
     last_message: Optional[str] = None

@@ -77,20 +77,26 @@ async def enqueue_chat(
 )
 async def list_chat_conversations(
     mode: Optional[ChatMode] = Query(None, description="Filter by conversation channel ('customer' or 'copilot')"),
+    ticket_id: Optional[uuid.UUID] = Query(None, description="Filter by associated ticket UUID"),
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
     current_user: UserContext = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ) -> ChatConversationListResponse:
     """List persisted AI conversations scoped to the authenticated caller and tenant."""
     try:
         return await chat_service.list_user_conversations(
+            db=db,
             current_user=current_user,
             mode=mode,
+            ticket_id=ticket_id,
             limit=limit,
             offset=offset,
         )
     except chat_service.ChatForbiddenError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except chat_service.ChatNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except chat_service.ChatValidationError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
     except chat_service.ChatServiceUnavailableError as exc:
@@ -108,16 +114,20 @@ async def list_chat_conversations(
 async def get_chat_conversation_messages(
     conversation_id: str,
     mode: Optional[ChatMode] = Query(None, description="Optional channel scope ('customer' or 'copilot')"),
+    ticket_id: Optional[uuid.UUID] = Query(None, description="Optional associated ticket UUID scope"),
     limit: int = Query(100, ge=1, le=200),
     offset: int = Query(0, ge=0),
     current_user: UserContext = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ) -> ChatConversationMessagesResponse:
     """Retrieve persisted chronological message history for an owned AI conversation."""
     try:
         return await chat_service.get_user_conversation_messages(
+            db=db,
             current_user=current_user,
             conversation_id=conversation_id,
             mode=mode,
+            ticket_id=ticket_id,
             limit=limit,
             offset=offset,
         )

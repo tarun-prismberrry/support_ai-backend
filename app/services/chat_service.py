@@ -429,13 +429,19 @@ async def _call_orchestrator_internal(
 
 async def list_user_conversations(
     *,
+    db: Optional[AsyncSession] = None,
     current_user: UserContext,
     mode: Optional[ChatMode] = None,
+    ticket_id: Optional[uuid.UUID] = None,
     limit: int = 20,
     offset: int = 0,
 ) -> ChatConversationListResponse:
     """List persistent AI conversations belonging strictly to the authenticated caller."""
     effective_mode = _resolve_authorized_history_mode(current_user, mode)
+    if ticket_id is not None:
+        if db is None:
+            raise ChatValidationError("Database session is required when filtering by ticket_id")
+        await _validate_ticket_access(db, ticket_id=ticket_id, current_user=current_user)
     params: dict[str, str] = {
         "org_id": str(current_user.org_id),
         "user_id": str(current_user.user_id),
@@ -444,6 +450,8 @@ async def list_user_conversations(
     }
     if effective_mode is not None:
         params["mode"] = effective_mode
+    if ticket_id is not None:
+        params["ticket_id"] = str(ticket_id)
 
     raw = await _call_orchestrator_internal("GET", "/internal/conversations", params=params)
     return ChatConversationListResponse.model_validate(raw)
@@ -451,9 +459,11 @@ async def list_user_conversations(
 
 async def get_user_conversation_messages(
     *,
+    db: Optional[AsyncSession] = None,
     current_user: UserContext,
     conversation_id: str,
     mode: Optional[ChatMode] = None,
+    ticket_id: Optional[uuid.UUID] = None,
     limit: int = 100,
     offset: int = 0,
 ) -> ChatConversationMessagesResponse:
@@ -471,6 +481,10 @@ async def get_user_conversation_messages(
         mode,
         conversation_id=clean_conv_id,
     )
+    if ticket_id is not None:
+        if db is None:
+            raise ChatValidationError("Database session is required when filtering by ticket_id")
+        await _validate_ticket_access(db, ticket_id=ticket_id, current_user=current_user)
     params: dict[str, str] = {
         "org_id": str(current_user.org_id),
         "user_id": str(current_user.user_id),
@@ -479,6 +493,8 @@ async def get_user_conversation_messages(
     }
     if effective_mode is not None:
         params["mode"] = effective_mode
+    if ticket_id is not None:
+        params["ticket_id"] = str(ticket_id)
 
     raw = await _call_orchestrator_internal(
         "GET",
