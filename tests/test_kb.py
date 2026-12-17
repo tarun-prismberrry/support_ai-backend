@@ -816,3 +816,50 @@ async def test_rag_status_list_delete_and_search_delegation(
                 )
             )
             await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_kb_rag_health_reports_local_and_external_rag_status(
+    client: AsyncClient,
+    bob_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GET /api/v1/kb/rag-health reports local fallback when unset and probes RAG when configured."""
+    local_resp = await client.get("/api/v1/kb/rag-health", headers=bob_headers)
+    assert local_resp.status_code == 200
+    assert local_resp.json()["mode"] == "local_db"
+    assert local_resp.json()["status"] == "local_only"
+
+    state = {"healthy": True}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health/ready":
+            if state["healthy"]:
+                return httpx.Response(200, json={"status": "ready"})
+            return httpx.Response(503, json={"error": {"message": "pgvector down"}})
+        return httpx.Response(404)
+
+    monkeypatch.setenv("RAG_SERVICE_URL", "http://rag.local")
+    get_settings.cache_clear()
+    rag_client.set_rag_transport_override(httpx.MockTransport(handler))
+    try:
+        ready_resp = await client.get("/api/v1/kb/rag-health", headers=bob_headers)
+        assert ready_resp.status_code == 200
+        ready_body = ready_resp.json()
+        assert ready_body["mode"] == "external_rag"
+        assert ready_body["healthy"] is True
+        assert ready_body["status"] == "ready"
+        assert isinstance(ready_body["latency_ms"], float)
+
+        state["healthy"] = False
+        down_resp = await client.get("/api/v1/kb/rag-health", headers=bob_headers)
+        assert down_resp.status_code == 200
+        down_body = down_resp.json()
+        assert down_body["mode"] == "external_rag"
+        assert down_body["healthy"] is False
+        assert down_body["status"] == "unavailable"
+        assert "pgvector down" in (down_body["detail"] or "")
+    finally:
+        rag_client.set_rag_transport_override(None)
+        monkeypatch.setenv("RAG_SERVICE_URL", "")
+        get_settings.cache_clear()

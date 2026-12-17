@@ -245,3 +245,14 @@ class RagDeleteDocumentResponse(BaseModel):
     status: str
     document_id: uuid.UUID
     chunks_deleted: int = 0
+
+
+class RagServiceHealthResponse(BaseModel):
+    """Status of Backend's connection to the external RAG microservice."""
+
+    configured: bool
+    mode: Literal["external_rag", "local_db"]
+    healthy: bool
+    status: Literal["ready", "unavailable", "local_only"]
+    latency_ms: Optional[float] = None
+    detail: Optional[str] = None

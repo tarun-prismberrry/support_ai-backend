@@ -6,11 +6,12 @@ Provides async HTTP clients and deterministic persona auth headers.
 from __future__ import annotations
 
 import uuid
-from typing import AsyncGenerator
+from typing import AsyncGenerator, Generator
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from app.core.config import get_settings
 from app.core.database import async_session_factory
 from app.core.redis import get_redis_client
 from app.core.security import create_access_token
@@ -26,6 +27,16 @@ CHARLIE_USER_ID = uuid.UUID("ccccccc1-1111-1111-1111-111111111111")  # Org A Cus
 CHARLIE_CUSTOMER_ID = uuid.UUID("ccccccc2-2222-2222-2222-222222222222")
 DAVE_USER_ID = uuid.UUID("ddddddd2-2222-2222-2222-222222222222")     # Org B Admin
 EVE_USER_ID = uuid.UUID("eeeeeee1-1111-1111-1111-111111111111")      # Org B Customer
+
+
+@pytest.fixture(autouse=True)
+def _isolate_local_kb_tests_from_env(monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, None]:
+    """Keep Backend unit/API tests deterministic even when .env configures RAG_SERVICE_URL."""
+    monkeypatch.setenv("RAG_SERVICE_URL", "")
+    monkeypatch.setenv("RAG_SERVICE_TOKEN", "")
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
 
 
 @pytest.fixture(scope="session")

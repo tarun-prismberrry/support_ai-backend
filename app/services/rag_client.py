@@ -7,6 +7,7 @@ while hashing exact raw request bytes (including bounded multipart PDF uploads).
 from __future__ import annotations
 
 import json
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Optional
@@ -25,6 +26,7 @@ from app.schemas.rag import (
     RagDocumentStatusResponse,
     RagIngestionJobResponse,
     RagJobStatusResponse,
+    RagServiceHealthResponse,
 )
 
 # Optional transport override hook for deterministic pytest verification
@@ -68,6 +70,62 @@ def set_rag_transport_override(transport: Optional[httpx.AsyncBaseTransport]) ->
 def is_rag_configured() -> bool:
     """Return True when RAG_SERVICE_URL points to an active external RAG microservice."""
     return bool((get_settings().RAG_SERVICE_URL or "").strip())
+
+
+async def check_rag_health() -> RagServiceHealthResponse:
+    """Probe external RAG `/health/ready` when configured, or report local pgvector fallback mode."""
+    settings = get_settings()
+    base_url = (settings.RAG_SERVICE_URL or "").strip().rstrip("/")
+    if not base_url:
+        return RagServiceHealthResponse(
+            configured=False,
+            mode="local_db",
+            healthy=True,
+            status="local_only",
+            latency_ms=None,
+            detail="RAG_SERVICE_URL is unset; Backend using local support_ai_db fallback",
+        )
+
+    client_kwargs: dict[str, Any] = {
+        "timeout": httpx.Timeout(min(5.0, float(settings.RAG_TIMEOUT_SECONDS)))
+    }
+    if _rag_transport_override is not None:
+        client_kwargs["transport"] = _rag_transport_override
+
+    started = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            resp = await client.get(f"{base_url}/health/ready")
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+    except (httpx.TimeoutException, httpx.HTTPError) as exc:
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        return RagServiceHealthResponse(
+            configured=True,
+            mode="external_rag",
+            healthy=False,
+            status="unavailable",
+            latency_ms=elapsed_ms,
+            detail=f"External RAG service unreachable ({type(exc).__name__})",
+        )
+
+    if 200 <= resp.status_code < 300:
+        return RagServiceHealthResponse(
+            configured=True,
+            mode="external_rag",
+            healthy=True,
+            status="ready",
+            latency_ms=elapsed_ms,
+            detail="External RAG microservice is ready",
+        )
+
+    return RagServiceHealthResponse(
+        configured=True,
+        mode="external_rag",
+        healthy=False,
+        status="unavailable",
+        latency_ms=elapsed_ms,
+        detail=_extract_error_message(resp),
+    )
 
 
 def _trusted_context_headers(current_user: UserContext) -> dict[str, str]:

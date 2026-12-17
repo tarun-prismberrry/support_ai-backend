@@ -34,6 +34,7 @@ from app.schemas.rag import (
     RagDocumentStatusResponse,
     RagIngestionJobResponse,
     RagJobStatusResponse,
+    RagServiceHealthResponse,
 )
 from app.services import kb_service, rag_client
 
@@ -96,6 +97,18 @@ async def _read_bounded_pdf(file: UploadFile) -> bytes:
             detail="Uploaded PDF file is empty",
         )
     return raw_bytes
+
+
+@router.get(
+    "/rag-health",
+    response_model=RagServiceHealthResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def get_kb_rag_service_health(
+    _current_user: UserContext = Depends(get_current_user),
+) -> RagServiceHealthResponse:
+    """Report whether KB requests route to external RAG (`rag-builder`) or local DB fallback."""
+    return await rag_client.check_rag_health()
 
 
 @router.get(

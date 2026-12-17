@@ -211,6 +211,25 @@
             "description": "Filter by conversation channel ('customer' or 'copilot')"
           },
           {
+            "name": "ticket_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter by associated ticket UUID",
+              "title": "Ticket Id"
+            },
+            "description": "Filter by associated ticket UUID"
+          },
+          {
             "name": "limit",
             "in": "query",
             "required": false,
@@ -302,6 +321,25 @@
               "title": "Mode"
             },
             "description": "Optional channel scope ('customer' or 'copilot')"
+          },
+          {
+            "name": "ticket_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional associated ticket UUID scope",
+              "title": "Ticket Id"
+            },
+            "description": "Optional associated ticket UUID scope"
           },
           {
             "name": "limit",
@@ -2191,6 +2229,33 @@
         }
       }
     },
+    "/api/v1/kb/rag-health": {
+      "get": {
+        "tags": [
+          "Knowledge Base"
+        ],
+        "summary": "Get Kb Rag Service Health",
+        "description": "Report whether KB requests route to external RAG (`rag-builder`) or local DB fallback.",
+        "operationId": "get_kb_rag_service_health_api_v1_kb_rag_health_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RagServiceHealthResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/kb": {
       "get": {
         "tags": [
@@ -4046,6 +4111,18 @@
             ],
             "title": "Mode"
           },
+          "ticket_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ticket Id"
+          },
           "title": {
             "type": "string",
             "title": "Title"
@@ -5589,6 +5666,66 @@
         ],
         "title": "RagJobStatusResponse",
         "description": "Polling response for an asynchronous RAG PDF ingestion job."
+      },
+      "RagServiceHealthResponse": {
+        "properties": {
+          "configured": {
+            "type": "boolean",
+            "title": "Configured"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "external_rag",
+              "local_db"
+            ],
+            "title": "Mode"
+          },
+          "healthy": {
+            "type": "boolean",
+            "title": "Healthy"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ready",
+              "unavailable",
+              "local_only"
+            ],
+            "title": "Status"
+          },
+          "latency_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latency Ms"
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "required": [
+          "configured",
+          "mode",
+          "healthy",
+          "status"
+        ],
+        "title": "RagServiceHealthResponse",
+        "description": "Status of Backend's connection to the external RAG microservice."
       },
       "RefundRequest": {
         "properties": {

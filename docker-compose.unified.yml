@@ -37,6 +37,7 @@ services:
       - PORT=8000
       - REDIS_URL=redis://redis:6379/0
       - ORCHESTRATOR_INTERNAL_URL=http://orchestrator-api:8003
+      - RAG_SERVICE_URL=http://rag-service:8002
       - LOCAL_DATABASE_URL=postgresql+asyncpg://app_user:app_pass@host.docker.internal:5433/support_ai_db
       - LOCAL_DATABASE_ADMIN_URL=postgresql+asyncpg://postgres:postgres@host.docker.internal:5433/support_ai_db
     extra_hosts:
@@ -89,6 +90,36 @@ services:
       retries: 5
       start_period: 10s
 
+  rag-service:
+    build:
+      context: ../rag-builder
+      dockerfile: Dockerfile
+    container_name: support_ai_rag_service
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+    env_file:
+      - ../rag-builder/.env
+    environment:
+      - HOST=0.0.0.0
+      - PORT=8002
+      - REDIS_URL=redis://redis:6379/0
+      - RAG_BUILDER_PRELOAD_MODELS=true
+      - LOCAL_DATABASE_URL=postgresql+asyncpg://app_user:app_pass@host.docker.internal:5433/support_ai_db
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "8002:8002"
+    volumes:
+      - rag_hf_cache:/app/.cache/huggingface
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8002/health/ready"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
   orchestrator-api:
     build:
       context: ../support-agent-orchestrator
@@ -118,6 +149,7 @@ services:
       - MCP_TRANSPORT=streamable_http
       - MCP_BASE_URL=http://mcp-server:8001/mcp
       - BACKEND_BASE_URL=http://backend:8000/api/v1
+      - RAG_BASE_URL=http://rag-service:8002
       - LOCAL_DATABASE_URL=postgresql+asyncpg://orchestrator_user:orchestrator_pass@host.docker.internal:5433/orchestrator_db
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -151,6 +183,7 @@ services:
       - MCP_TRANSPORT=streamable_http
       - MCP_BASE_URL=http://mcp-server:8001/mcp
       - BACKEND_BASE_URL=http://backend:8000/api/v1
+      - RAG_BASE_URL=http://rag-service:8002
       - LOCAL_DATABASE_URL=postgresql+asyncpg://orchestrator_user:orchestrator_pass@host.docker.internal:5433/orchestrator_db
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -185,3 +218,4 @@ services:
 
 volumes:
   unified_redis_data:
+  rag_hf_cache:
