@@ -11,6 +11,12 @@ import urllib.parse
 import socket
 
 db_url = os.environ.get("DATABASE_URL_SYNC") or os.environ.get("DATABASE_URL", "")
+try:
+    from app.core.config import get_settings
+
+    db_url = get_settings().migration_database_url
+except Exception:
+    pass
 if db_url:
     clean_url = db_url.replace("postgresql+asyncpg://", "postgresql://")
     parsed = urllib.parse.urlparse(clean_url)
