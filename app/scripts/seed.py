@@ -28,7 +28,7 @@ from app.core.redis import get_redis_client
 from app.core.security import hash_password
 from app.models.billing import Invoice
 from app.models.rag import KnowledgeBaseArticle
-from app.models.tenant import Organization, Permission, Role, RolePermission
+from app.models.tenant import Organization, OrgDomainConfig, Permission, Role, RolePermission
 from app.models.ticket import Ticket, TicketMessage, TicketNote
 from app.models.user import Customer, User
 
@@ -147,6 +147,87 @@ async def seed_database() -> None:
         org_a = Organization(id=ORG_A_ID, name="Organization A", slug="org-a")
         org_b = Organization(id=ORG_B_ID, name="Organization B", slug="org-b")
         db.add_all([org_a, org_b])
+        await db.flush()
+
+        domain_cfg_a = OrgDomainConfig(
+            org_id=ORG_A_ID,
+            organization_description=(
+                "Organization A customer support, billing, ticket management, "
+                "and B2B SaaS platform troubleshooting."
+            ),
+            business_domain="b2b_saas_customer_support",
+            supported_products=list(PRODUCTS),
+            supported_services=[
+                "Customer Support",
+                "Account & Access Troubleshooting",
+                "Billing & Refund Operations",
+                "Platform & API Diagnostics",
+            ],
+            allowed_support_topics=[
+                "billing",
+                "refunds",
+                "invoices",
+                "tickets",
+                "technical troubleshooting",
+                "account security and SSO",
+                "API Gateway 502 errors",
+                "product configuration",
+            ],
+            supported_integrations=["REST API", "Webhooks", "SSO", "OAuth2", "Python SDK"],
+            permitted_operations=[
+                "ticket_lookup",
+                "ticket_creation",
+                "ticket_status_update",
+                "internal_note_summary",
+                "customer_reply_drafting",
+                "invoice_lookup",
+                "refund_inquiry",
+                "refund_execution",
+                "kb_search",
+            ],
+            customer_refusal_message=None,
+            staff_refusal_message=None,
+        )
+        domain_cfg_b = OrgDomainConfig(
+            org_id=ORG_B_ID,
+            organization_description=(
+                "Organization B customer support, billing, ticket management, "
+                "and enterprise cloud platform operations."
+            ),
+            business_domain="b2b_cloud_customer_support",
+            supported_products=list(PRODUCTS),
+            supported_services=[
+                "Customer Support",
+                "Managed Database Support",
+                "Billing & Refund Operations",
+                "API & Webhook Support",
+            ],
+            allowed_support_topics=[
+                "billing",
+                "refunds",
+                "invoices",
+                "tickets",
+                "cloud infrastructure",
+                "database cluster",
+                "JWT authentication",
+                "supported integrations",
+            ],
+            supported_integrations=["REST API", "JWT SSO", "OAuth2", "Webhooks", "Python SDK"],
+            permitted_operations=[
+                "ticket_lookup",
+                "ticket_creation",
+                "ticket_status_update",
+                "internal_note_summary",
+                "customer_reply_drafting",
+                "invoice_lookup",
+                "refund_inquiry",
+                "refund_execution",
+                "kb_search",
+            ],
+            customer_refusal_message=None,
+            staff_refusal_message=None,
+        )
+        db.add_all([domain_cfg_a, domain_cfg_b])
         await db.flush()
 
         # ---------------------------------------------------------------------
@@ -722,7 +803,7 @@ async def seed_database() -> None:
         print("✅ Synthetic Database Seeding Completed Successfully!")
         print()
         print("📊 Seeded Data Summary:")
-        print("  Organizations:     2 (Org A + Org B)")
+        print("  Organizations:     2 (Org A + Org B + OrgDomainConfig)")
         print("  Roles:             6 (Admin, Agent, Customer × 2 orgs)")
         print("  Users:             5 (Alice, Bob, Charlie, Dave, Eve)")
         print("  Customer Profiles: 67 (Charlie + 50 Org A + Eve + 15 Org B)")

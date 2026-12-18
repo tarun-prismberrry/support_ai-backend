@@ -8,7 +8,7 @@ import uuid
 from datetime import datetime
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class UserCreate(BaseModel):
@@ -94,3 +94,60 @@ class OrgRoutingSettingsUpdate(BaseModel):
     auto_assign_enabled: Optional[bool] = None
     strategy: Optional[Literal["round_robin", "least_loaded"]] = None
     assign_on_escalation_only: Optional[bool] = None
+
+
+def _clean_string_list(values: Optional[list[str]]) -> Optional[list[str]]:
+    if values is None:
+        return None
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in values:
+        val = str(item).strip()
+        if val and val.lower() not in seen:
+            cleaned.append(val[:120])
+            seen.add(val.lower())
+    return cleaned[:40]
+
+
+class OrgDomainConfigResponse(BaseModel):
+    """Per-organization server-managed domain restriction configuration."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    org_id: uuid.UUID
+    organization_description: str
+    business_domain: str
+    supported_products: list[str]
+    supported_services: list[str]
+    allowed_support_topics: list[str]
+    supported_integrations: list[str]
+    permitted_operations: list[str]
+    customer_refusal_message: Optional[str] = None
+    staff_refusal_message: Optional[str] = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class OrgDomainConfigUpdate(BaseModel):
+    """Admin-only payload to update per-organization AI domain restriction config."""
+
+    organization_description: Optional[str] = Field(default=None, max_length=1500)
+    business_domain: Optional[str] = Field(default=None, min_length=2, max_length=255)
+    supported_products: Optional[list[str]] = Field(default=None, max_length=40)
+    supported_services: Optional[list[str]] = Field(default=None, max_length=40)
+    allowed_support_topics: Optional[list[str]] = Field(default=None, max_length=40)
+    supported_integrations: Optional[list[str]] = Field(default=None, max_length=40)
+    permitted_operations: Optional[list[str]] = Field(default=None, max_length=40)
+    customer_refusal_message: Optional[str] = Field(default=None, max_length=500)
+    staff_refusal_message: Optional[str] = Field(default=None, max_length=500)
+
+    @field_validator(
+        "supported_products",
+        "supported_services",
+        "allowed_support_topics",
+        "supported_integrations",
+        "permitted_operations",
+    )
+    @classmethod
+    def _normalize_lists(cls, value: Optional[list[str]]) -> Optional[list[str]]:
+        return _clean_string_list(value)

@@ -9,6 +9,7 @@ from app.models.billing import Invoice
 from app.models.rag import KnowledgeBaseArticle
 from app.models.tenant import (
     Organization,
+    OrgDomainConfig,
     OrgRoutingSettings,
     OrgRoutingState,
     Permission,
@@ -22,6 +23,7 @@ __all__ = [
     "UUIDPrimaryKeyMixin",
     "TimestampMixin",
     "Organization",
+    "OrgDomainConfig",
     "OrgRoutingSettings",
     "OrgRoutingState",
     "Role",

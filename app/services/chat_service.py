@@ -25,6 +25,7 @@ from app.core.dependencies import UserContext
 from app.core.redis import get_redis_client
 from app.core.security import redact_sensitive_text, sign_internal_headers
 from app.models.ticket import Ticket
+from app.services.domain_config_service import get_effective_domain_config_payload
 from app.schemas.chat import (
     ChatAcceptedResponse,
     ChatConversationListResponse,
@@ -191,6 +192,7 @@ async def enqueue_chat_job(
     job_id = uuid.uuid4()
     thread_id = payload.thread_id or uuid.uuid4()
     sanitized_message = redact_sensitive_text(payload.message)
+    domain_config = await get_effective_domain_config_payload(db, org_id=current_user.org_id)
 
     job_payload = {
         "job_id": str(job_id),
@@ -206,6 +208,7 @@ async def enqueue_chat_job(
             "permissions": current_user.permissions,
             "authorized_kb_tiers": current_user.authorized_kb_tiers,
             "mode": payload.mode,
+            "domain_config": domain_config,
         },
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
