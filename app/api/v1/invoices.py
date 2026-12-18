@@ -24,11 +24,13 @@ from app.schemas.billing import (
     ApproveRefundResponse,
     InvoiceResponse,
     ReconcileRefundRequest,
+    RefundHistoryItemResponse,
     RefundRequest,
     RefundResponse,
     RejectRefundRequest,
     RejectRefundResponse,
 )
+from app.schemas.pagination import PaginatedResponse
 from app.services import billing_service
 from app.services.billing_service import (
     BillingBadRequestError,
@@ -42,24 +44,76 @@ from app.services.billing_service import (
 router = APIRouter(prefix="/invoices", tags=["Invoices & Billing"])
 
 
-@router.get("", response_model=list[InvoiceResponse], status_code=status.HTTP_200_OK)
+@router.get("", response_model=PaginatedResponse[InvoiceResponse], status_code=status.HTTP_200_OK)
 async def list_invoices(
     customer_id: Optional[uuid.UUID] = Query(None, description="Filter by customer ID (staff only)"),
-    limit: int = Query(10, ge=1, le=50),
-    offset: int = Query(0, ge=0),
+    status_filter: Optional[str] = Query(None, alias="status", description="Filter by invoice status"),
+    ticket_id: Optional[uuid.UUID] = Query(None, description="Filter by linked ticket UUID"),
+    query: Optional[str] = Query(None, description="Case-insensitive filter on product_name"),
+    sort_order: str = Query("created_at_desc", description="created_at_desc | created_at_asc | amount_desc | amount_asc"),
+    cursor: Optional[str] = Query(None, description="Opaque keyset pagination cursor"),
+    page_size: Optional[int] = Query(None, ge=1),
+    limit: Optional[int] = Query(None, ge=1),
+    include_total: bool = Query(True),
     current_user: UserContext = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> list[Invoice]:
-    """List invoices for the caller's organization (staff sees org; customers see own)."""
-    return await billing_service.list_invoices(
-        db,
-        org_id=current_user.org_id,
-        user_id=current_user.user_id,
-        permissions=current_user.permissions,
-        customer_id=customer_id,
-        limit=limit,
-        offset=offset,
-    )
+) -> PaginatedResponse[InvoiceResponse]:
+    """List invoices for the caller's organization with cursor-based keyset pagination."""
+    try:
+        return await billing_service.list_invoices(
+            db,
+            org_id=current_user.org_id,
+            user_id=current_user.user_id,
+            permissions=current_user.permissions,
+            customer_id=customer_id,
+            status_filter=status_filter,
+            ticket_id=ticket_id,
+            query=query,
+            sort_order=sort_order,
+            cursor=cursor,
+            page_size=page_size,
+            limit=limit,
+            include_total=include_total,
+        )
+    except BillingForbiddenError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+
+
+@router.get(
+    "/refund-history",
+    response_model=PaginatedResponse[RefundHistoryItemResponse],
+    status_code=status.HTTP_200_OK,
+)
+async def list_refund_history(
+    customer_id: Optional[uuid.UUID] = Query(None, description="Filter by customer UUID (staff only)"),
+    invoice_id: Optional[uuid.UUID] = Query(None, description="Filter by invoice UUID"),
+    action: Optional[str] = Query(None, description="Filter by exact refund action (e.g. refund.issue)"),
+    sort_order: str = Query("created_at_desc", description="created_at_desc | created_at_asc"),
+    cursor: Optional[str] = Query(None, description="Opaque keyset pagination cursor"),
+    page_size: Optional[int] = Query(None, ge=1),
+    limit: Optional[int] = Query(None, ge=1),
+    include_total: bool = Query(True),
+    current_user: UserContext = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> PaginatedResponse[RefundHistoryItemResponse]:
+    """List paginated refund lifecycle audit history scoped to tenant and billing ownership."""
+    try:
+        return await billing_service.list_refund_history(
+            db,
+            org_id=current_user.org_id,
+            user_id=current_user.user_id,
+            permissions=current_user.permissions,
+            customer_id=customer_id,
+            invoice_id=invoice_id,
+            action=action,
+            sort_order=sort_order,
+            cursor=cursor,
+            page_size=page_size,
+            limit=limit,
+            include_total=include_total,
+        )
+    except BillingForbiddenError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
 
 
 @router.get("/{invoice_id}", response_model=InvoiceResponse, status_code=status.HTTP_200_OK)

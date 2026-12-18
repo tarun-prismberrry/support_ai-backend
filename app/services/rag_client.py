@@ -15,7 +15,18 @@ import httpx
 
 from app.core.config import get_settings
 from app.core.dependencies import UserContext
+from app.core.pagination import (
+    CursorValidationError,
+    SortColumnSpec,
+    canonicalize_filters,
+    compute_filter_hash,
+    compute_scope_hash,
+    decode_and_verify_cursor,
+    encode_cursor,
+    resolve_page_size,
+)
 from app.core.security import sign_internal_headers
+from app.schemas.pagination import PaginatedResponse
 from app.schemas.rag import (
     AccessLevel,
     KnowledgeBaseSearchRequest,
@@ -324,11 +335,40 @@ async def list_rag_documents(
     *,
     current_user: UserContext,
     access_level: Optional[AccessLevel] = None,
-    limit: int = 50,
-    offset: int = 0,
-) -> list[RagDocumentStatusResponse]:
-    """List RAG-managed documents visible to the caller's authorized tiers."""
-    params: dict[str, str] = {"limit": str(limit), "offset": str(offset)}
+    cursor: Optional[str] = None,
+    page_size: Optional[int] = None,
+    limit: Optional[int] = None,
+) -> PaginatedResponse[RagDocumentStatusResponse]:
+    """List RAG-managed documents visible to the caller's authorized tiers with signed cursors."""
+    effective_page_size = resolve_page_size(page_size, limit=limit)
+    sort_order = "updated_at_desc"
+    applied_filters = canonicalize_filters({"access_level": access_level})
+    filter_hash = compute_filter_hash(applied_filters)
+    scope_hash = compute_scope_hash(
+        org_id=current_user.org_id,
+        user_id=current_user.user_id,
+        scope_tags=current_user.authorized_kb_tiers,
+    )
+    offset_specs = [SortColumnSpec(column=None, descending=False, kind="int")]
+
+    offset = 0
+    if cursor is not None and cursor.strip():
+        try:
+            _dir, keys, _cached_tc = decode_and_verify_cursor(
+                cursor,
+                expected_resource="kb_documents_rag",
+                org_id=current_user.org_id,
+                user_id=current_user.user_id,
+                expected_scope_hash=scope_hash,
+                expected_sort_order=sort_order,
+                expected_filter_hash=filter_hash,
+                specs=offset_specs,
+            )
+            offset = max(0, int(keys[0]))
+        except CursorValidationError as exc:
+            raise exc.to_http_exception() from exc
+
+    params: dict[str, str] = {"limit": str(effective_page_size + 1), "offset": str(offset)}
     if access_level is not None:
         params["access_level"] = access_level
     resp = await _send_signed_request(
@@ -343,7 +383,59 @@ async def list_rag_documents(
     )
     if not isinstance(raw_items, list):
         raise RagUnavailableError("Invalid document list payload returned by RAG")
-    return [_map_rag_document_status(item) for item in raw_items if isinstance(item, dict)]
+
+    mapped = [_map_rag_document_status(item) for item in raw_items if isinstance(item, dict)]
+    has_next = len(mapped) > effective_page_size
+    page_items = mapped[:effective_page_size]
+    has_previous = offset > 0
+
+    raw_total = body.get("total_count", body.get("total")) if isinstance(body, dict) else None
+    total_count = int(raw_total) if isinstance(raw_total, int) else None
+
+    next_cursor = (
+        encode_cursor(
+            resource="kb_documents_rag",
+            org_id=current_user.org_id,
+            user_id=current_user.user_id,
+            scope_hash=scope_hash,
+            direction="next",
+            keys=[offset + len(page_items)],
+            specs=offset_specs,
+            sort_order=sort_order,
+            filter_hash=filter_hash,
+            total_count=total_count,
+        )
+        if has_next
+        else None
+    )
+    prev_cursor = (
+        encode_cursor(
+            resource="kb_documents_rag",
+            org_id=current_user.org_id,
+            user_id=current_user.user_id,
+            scope_hash=scope_hash,
+            direction="prev",
+            keys=[max(0, offset - effective_page_size)],
+            specs=offset_specs,
+            sort_order=sort_order,
+            filter_hash=filter_hash,
+            total_count=total_count,
+        )
+        if has_previous
+        else None
+    )
+    return PaginatedResponse(
+        items=page_items,
+        total_count=total_count,
+        page_size=effective_page_size,
+        returned_count=len(page_items),
+        has_next=has_next,
+        has_previous=has_previous,
+        next_cursor=next_cursor,
+        previous_cursor=prev_cursor,
+        applied_filters=applied_filters,
+        sort_order=sort_order,
+    )
 
 
 async def delete_rag_document(

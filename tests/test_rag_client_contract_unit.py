@@ -195,7 +195,12 @@ async def test_list_job_and_delete_map_rag_response_fields(
 
     rag_client.set_rag_transport_override(httpx.MockTransport(handler))
     try:
-        docs = await rag_client.list_rag_documents(current_user=user)
+        docs_page = await rag_client.list_rag_documents(current_user=user)
+        assert docs_page.total_count == 1
+        assert docs_page.returned_count == 1
+        assert docs_page.has_next is False
+        assert docs_page.has_previous is False
+        docs = docs_page.items
         assert len(docs) == 1
         assert docs[0].document_id == doc_id
         assert docs[0].chunk_count == 12

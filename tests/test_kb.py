@@ -41,7 +41,8 @@ async def test_kb_list_enforces_authorized_tiers_and_tenant(
     # Charlie (End_Customer): public only
     charlie_resp = await client.get("/kb", headers=charlie_headers)
     assert charlie_resp.status_code == 200
-    charlie_items = charlie_resp.json()
+    charlie_payload = charlie_resp.json()
+    charlie_items = charlie_payload["items"]
     assert len(charlie_items) > 0
     assert {item["access_level"] for item in charlie_items} == {"public"}
     assert all(item["org_id"] == str(ORG_A_ID) for item in charlie_items)
@@ -49,15 +50,15 @@ async def test_kb_list_enforces_authorized_tiers_and_tenant(
     # Bob (Support_Agent): public + internal_staff (no admin_only)
     bob_resp = await client.get("/kb", headers=bob_headers)
     assert bob_resp.status_code == 200
-    bob_tiers = {item["access_level"] for item in bob_resp.json()}
+    bob_tiers = {item["access_level"] for item in bob_resp.json()["items"]}
     assert "public" in bob_tiers
     assert "internal_staff" in bob_tiers
     assert "admin_only" not in bob_tiers
 
     # Alice (Org_Admin): all three tiers in Org A only
-    alice_resp = await client.get("/kb", headers=alice_headers)
+    alice_resp = await client.get("/kb", params={"page_size": 50}, headers=alice_headers)
     assert alice_resp.status_code == 200
-    alice_items = alice_resp.json()
+    alice_items = alice_resp.json()["items"]
     assert {item["access_level"] for item in alice_items} == {"public", "internal_staff", "admin_only"}
     assert all(item["org_id"] == str(ORG_A_ID) for item in alice_items)
 
@@ -482,7 +483,7 @@ async def test_kb_batch_ingest_atomic_rbac_and_audit(
             headers=alice_headers,
         )
         assert audit_resp.status_code == 200
-        logs = audit_resp.json()
+        logs = audit_resp.json()["items"]
         assert len(logs) == 1
         assert logs[0]["details"]["chunks_created"] == 3
     finally:
@@ -623,7 +624,7 @@ async def test_rag_pdf_upload_signs_raw_bytes_and_enforces_bounds(
             headers=alice_headers,
         )
         assert audit_resp.status_code == 200
-        assert len(audit_resp.json()) == 1
+        assert len(audit_resp.json()["items"]) == 1
     finally:
         rag_client.set_rag_transport_override(None)
         monkeypatch.delenv("RAG_MAX_UPLOAD_BYTES", raising=False)
@@ -762,7 +763,7 @@ async def test_rag_status_list_delete_and_search_delegation(
         # List documents + defense-in-depth tier check on document status
         r_list = await client.get("/api/v1/kb/documents", headers=charlie_headers)
         assert r_list.status_code == 200
-        assert len(r_list.json()) == 1
+        assert len(r_list.json()["items"]) == 1
         assert (
             await client.get(f"/api/v1/kb/documents/{admin_doc_id}", headers=bob_headers)
         ).status_code == 403
@@ -816,3 +817,56 @@ async def test_rag_status_list_delete_and_search_delegation(
                 )
             )
             await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_kb_list_and_documents_validate_cursor_even_with_empty_tiers(db_session) -> None:
+    from fastapi import HTTPException
+    from app.core.pagination import SortColumnSpec, encode_cursor
+    from app.models.rag import KnowledgeBaseArticle
+    from app.services import kb_service
+    from tests.conftest import BOB_USER_ID
+
+    art_specs = [
+        SortColumnSpec(KnowledgeBaseArticle.document_id, descending=False, kind="uuid"),
+        SortColumnSpec(KnowledgeBaseArticle.chunk_index, descending=False, kind="int"),
+        SortColumnSpec(KnowledgeBaseArticle.id, descending=False, kind="uuid"),
+    ]
+    forged = encode_cursor(
+        resource="kb_articles",
+        org_id=ORG_A_ID,
+        user_id=BOB_USER_ID,
+        scope_hash="deadbeef00000000",
+        direction="next",
+        keys=[uuid.uuid4(), 0, uuid.uuid4()],
+        specs=art_specs,
+        sort_order="chunk_index_asc",
+        filter_hash="empty",
+    )
+    with pytest.raises(HTTPException) as art_exc:
+        await kb_service.list_articles(
+            db_session,
+            org_id=ORG_A_ID,
+            user_id=BOB_USER_ID,
+            authorized_kb_tiers=[],
+            cursor=forged,
+        )
+    assert art_exc.value.status_code == 403
+    with pytest.raises(HTTPException) as doc_exc:
+        await kb_service.list_documents(
+            db_session,
+            org_id=ORG_A_ID,
+            user_id=BOB_USER_ID,
+            authorized_kb_tiers=[],
+            cursor=forged,
+        )
+    assert doc_exc.value.status_code in {400, 403}
+    with pytest.raises(HTTPException) as bad_exc:
+        await kb_service.list_articles(
+            db_session,
+            org_id=ORG_A_ID,
+            user_id=BOB_USER_ID,
+            authorized_kb_tiers=[],
+            cursor="tampered.cursor",
+        )
+    assert bad_exc.value.status_code == 400

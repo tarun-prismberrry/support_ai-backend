@@ -30,7 +30,7 @@ async def test_agent_creates_and_reads_internal_notes(client: AsyncClient, bob_h
     # 2. Read notes list
     list_resp = await client.get(f"/tickets/{CHARLIE_TICKET_ID}/notes", headers=bob_headers)
     assert list_resp.status_code == 200
-    notes = list_resp.json()
+    notes = list_resp.json()["items"]
     assert len(notes) > 0
 
 

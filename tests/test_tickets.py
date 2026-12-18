@@ -24,11 +24,15 @@ async def test_customer_lists_only_own_tickets(client: AsyncClient, charlie_head
     """Customers must only see their own tickets, not tickets of other customers."""
     response = await client.get("/tickets", headers=charlie_headers)
     assert response.status_code == 200
-    tickets = response.json()
+    payload = response.json()
+    tickets = payload["items"]
     assert len(tickets) > 0
-    # Every ticket returned must belong to Charlie
+    assert payload["total_count"] >= len(tickets)
+    # Every ticket returned must belong to Charlie, and staff PII is omitted
     for t in tickets:
         assert t["customer_id"] == "ccccccc2-2222-2222-2222-222222222222"
+        assert t.get("customer_name") is None
+        assert t.get("customer_email") is None
 
 
 @pytest.mark.asyncio
@@ -36,7 +40,7 @@ async def test_support_agent_lists_all_org_tickets(client: AsyncClient, bob_head
     """Support agents must be able to view tickets across the entire organization."""
     response = await client.get("/tickets", params={"limit": 50}, headers=bob_headers)
     assert response.status_code == 200
-    tickets = response.json()
+    tickets = response.json()["items"]
     assert len(tickets) > 1
     # Check that tickets from multiple customers in Org A appear
     customer_ids = {t["customer_id"] for t in tickets}
@@ -48,7 +52,7 @@ async def test_support_agent_filters_tickets_by_category(client: AsyncClient, bo
     """Support agents can filter tickets by category (matching MCP search_tickets tool)."""
     response = await client.get("/tickets", params={"category": "billing"}, headers=bob_headers)
     assert response.status_code == 200
-    tickets = response.json()
+    tickets = response.json()["items"]
     assert len(tickets) > 0
     for t in tickets:
         assert t["category"].lower() == "billing"
@@ -137,7 +141,9 @@ async def test_ticket_dialogue_message_history(client: AsyncClient, charlie_head
     # 1. Fetch message history
     history_resp = await client.get(f"/tickets/{CHARLIE_TICKET_ID}/messages", headers=charlie_headers)
     assert history_resp.status_code == 200
-    messages = history_resp.json()
+    payload = history_resp.json()
+    messages = payload["items"]
+    assert payload["returned_count"] == len(messages)
     assert len(messages) >= 2  # Seeded with multi-turn dialogue
 
     # 2. Append new customer message
@@ -258,7 +264,7 @@ async def test_ticket_manual_assign_claim_filters_and_rbac(
         # Unassigned filter returns the ticket
         unassigned_list = (
             await client.get("/api/v1/tickets", params={"unassigned": True, "limit": 50}, headers=bob_headers)
-        ).json()
+        ).json()["items"]
         assert any(t["id"] == str(tid) for t in unassigned_list)
 
         # Bob claims the unassigned ticket -> transitions open -> in_progress
@@ -278,7 +284,7 @@ async def test_ticket_manual_assign_claim_filters_and_rbac(
                 params={"assigned_agent_id": str(BOB_USER_ID), "limit": 50},
                 headers=bob_headers,
             )
-        ).json()
+        ).json()["items"]
         assert any(t["id"] == str(tid) for t in bobs_tickets)
 
         # Validation: cannot assign a customer or cross-org user

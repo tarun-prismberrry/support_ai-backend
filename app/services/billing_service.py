@@ -20,12 +20,20 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Optional
 
 import httpx
-from sqlalchemy import and_, or_, select, text
+from sqlalchemy import and_, false, func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import record_audit_log
 from app.core.config import get_settings
+from app.core.pagination import (
+    SortColumnSpec,
+    canonicalize_filters,
+    compute_scope_hash,
+    paginate_keyset_query,
+    resolve_page_size,
+    validate_sort_order,
+)
 from app.core.redis import get_redis_client
 from app.core.security import sign_internal_headers
 from app.models.audit import AuditLog
@@ -34,13 +42,16 @@ from app.models.user import Customer
 from app.schemas.billing import (
     ApproveRefundRequest,
     ApproveRefundResponse,
+    InvoiceResponse,
     PaymentCallbackRequest,
     ReconcileRefundRequest,
+    RefundHistoryItemResponse,
     RefundRequest,
     RefundResponse,
     RejectRefundRequest,
     RejectRefundResponse,
 )
+from app.schemas.pagination import PaginatedResponse
 from app.services.payment_provider import (
     PaymentDeclinedError,
     PaymentOutcome,
@@ -584,6 +595,46 @@ async def _dispatch_hitl_decision(payload: dict[str, Any]) -> bool:
     return dispatched
 
 
+INVOICE_SORT_SPECS: dict[str, list[SortColumnSpec]] = {
+    "created_at_desc": [
+        SortColumnSpec(Invoice.created_at, descending=True, kind="datetime"),
+        SortColumnSpec(Invoice.id, descending=True, kind="uuid"),
+    ],
+    "created_at_asc": [
+        SortColumnSpec(Invoice.created_at, descending=False, kind="datetime"),
+        SortColumnSpec(Invoice.id, descending=False, kind="uuid"),
+    ],
+    "amount_desc": [
+        SortColumnSpec(Invoice.amount, descending=True, kind="decimal"),
+        SortColumnSpec(Invoice.id, descending=True, kind="uuid"),
+    ],
+    "amount_asc": [
+        SortColumnSpec(Invoice.amount, descending=False, kind="decimal"),
+        SortColumnSpec(Invoice.id, descending=False, kind="uuid"),
+    ],
+}
+
+REFUND_HISTORY_SORT_SPECS: dict[str, list[SortColumnSpec]] = {
+    "created_at_desc": [
+        SortColumnSpec(AuditLog.created_at, descending=True, kind="datetime"),
+        SortColumnSpec(AuditLog.id, descending=True, kind="uuid"),
+    ],
+    "created_at_asc": [
+        SortColumnSpec(AuditLog.created_at, descending=False, kind="datetime"),
+        SortColumnSpec(AuditLog.id, descending=False, kind="uuid"),
+    ],
+}
+
+_BILLING_SCOPE_PERMS = {
+    "*",
+    "ticket.read:org",
+    "refund.issue",
+    "refund.approve",
+    "billing.read:org",
+    "billing.read:own",
+}
+
+
 async def list_invoices(
     db: AsyncSession,
     *,
@@ -591,23 +642,184 @@ async def list_invoices(
     user_id: uuid.UUID,
     permissions: list[str],
     customer_id: Optional[uuid.UUID] = None,
-    limit: int = 10,
-    offset: int = 0,
-) -> list[Invoice]:
-    """List invoices scoped to org_id (and linked customer for non-staff callers)."""
-    stmt = select(Invoice).where(Invoice.org_id == org_id)
+    status_filter: Optional[str] = None,
+    ticket_id: Optional[uuid.UUID] = None,
+    query: Optional[str] = None,
+    sort_order: str = "created_at_desc",
+    cursor: Optional[str] = None,
+    page_size: Optional[int] = None,
+    limit: Optional[int] = None,
+    include_total: bool = True,
+) -> PaginatedResponse[InvoiceResponse]:
+    """List invoices with cursor-based keyset pagination scoped to org_id & billing RBAC."""
+    effective_page_size = resolve_page_size(page_size, limit=limit)
+    validated_sort = validate_sort_order(sort_order, INVOICE_SORT_SPECS)
+    sort_specs = INVOICE_SORT_SPECS[validated_sort]
 
-    if _is_billing_staff(permissions):
-        if customer_id:
+    stmt = select(Invoice).where(Invoice.org_id == org_id)
+    is_staff = _is_billing_staff(permissions)
+    resolved_customer_id: Optional[uuid.UUID] = None
+
+    if is_staff:
+        if customer_id is not None:
             stmt = stmt.where(Invoice.customer_id == customer_id)
     else:
         resolved_customer_id = await _resolve_customer_id_for_user(db, user_id=user_id, org_id=org_id)
+        if customer_id is not None and (not resolved_customer_id or customer_id != resolved_customer_id):
+            raise BillingForbiddenError("Customers cannot query invoices of another customer")
         if not resolved_customer_id:
-            return []
-        stmt = stmt.where(Invoice.customer_id == resolved_customer_id)
+            stmt = stmt.where(false())
+        else:
+            stmt = stmt.where(Invoice.customer_id == resolved_customer_id)
 
-    stmt = stmt.order_by(Invoice.created_at.desc()).limit(limit).offset(offset)
-    return list((await db.execute(stmt)).scalars().all())
+    if status_filter and status_filter.strip():
+        stmt = stmt.where(Invoice.status == status_filter.strip().lower())
+    if ticket_id is not None:
+        stmt = stmt.where(Invoice.ticket_id == ticket_id)
+    if query and query.strip():
+        pattern = f"%{query.strip()}%"
+        stmt = stmt.where(Invoice.product_name.ilike(pattern))
+
+    applied_filters = canonicalize_filters(
+        {
+            "customer_id": customer_id if is_staff else None,
+            "status": status_filter.strip().lower() if status_filter and status_filter.strip() else None,
+            "ticket_id": ticket_id,
+            "query": query,
+        }
+    )
+    scope_hash = compute_scope_hash(
+        org_id=org_id,
+        user_id=user_id,
+        customer_id=resolved_customer_id,
+        permissions=[p for p in permissions if p in _BILLING_SCOPE_PERMS],
+    )
+    sort_attr = "amount" if validated_sort.startswith("amount") else "created_at"
+    return await paginate_keyset_query(
+        db=db,
+        base_stmt=stmt,
+        resource="invoices",
+        org_id=org_id,
+        user_id=user_id,
+        scope_hash=scope_hash,
+        sort_order=validated_sort,
+        sort_specs=sort_specs,
+        applied_filters=applied_filters,
+        page_size=effective_page_size,
+        cursor=cursor,
+        include_total=include_total,
+        key_extractor=lambda row: [getattr(row, sort_attr), row.id],
+        item_serializer=lambda row: InvoiceResponse.model_validate(row),
+    )
+
+
+def _serialize_refund_history_row(row: Any) -> RefundHistoryItemResponse:
+    audit, invoice = row[0], row[1]
+    details = audit.details if isinstance(audit.details, dict) else {}
+    raw_amount = details.get("amount")
+    parsed_amount: Optional[Decimal] = None
+    if raw_amount is not None:
+        try:
+            parsed_amount = Decimal(str(raw_amount))
+        except (InvalidOperation, ValueError):
+            parsed_amount = None
+    return RefundHistoryItemResponse(
+        id=audit.id,
+        org_id=audit.org_id,
+        invoice_id=audit.resource_id or (invoice.id if invoice else None),
+        customer_id=invoice.customer_id if invoice else None,
+        actor_id=audit.actor_id,
+        action=audit.action,
+        amount=parsed_amount,
+        currency=str(details.get("currency") or (invoice.currency if invoice else "USD") or "USD").upper(),
+        reason=details.get("reason"),
+        invoice_status=invoice.status if invoice else None,
+        product_name=invoice.product_name if invoice else None,
+        idempotency_key=details.get("idempotency_key"),
+        created_at=audit.created_at,
+    )
+
+
+async def list_refund_history(
+    db: AsyncSession,
+    *,
+    org_id: uuid.UUID,
+    user_id: uuid.UUID,
+    permissions: list[str],
+    customer_id: Optional[uuid.UUID] = None,
+    invoice_id: Optional[uuid.UUID] = None,
+    action: Optional[str] = None,
+    sort_order: str = "created_at_desc",
+    cursor: Optional[str] = None,
+    page_size: Optional[int] = None,
+    limit: Optional[int] = None,
+    include_total: bool = True,
+) -> PaginatedResponse[RefundHistoryItemResponse]:
+    """List paginated refund audit history enforcing tenant and customer ownership boundaries."""
+    effective_page_size = resolve_page_size(page_size, limit=limit)
+    validated_sort = validate_sort_order(sort_order, REFUND_HISTORY_SORT_SPECS)
+    sort_specs = REFUND_HISTORY_SORT_SPECS[validated_sort]
+
+    is_staff = _is_billing_staff(permissions)
+    resolved_customer_id: Optional[uuid.UUID] = None
+
+    stmt = (
+        select(AuditLog, Invoice)
+        .outerjoin(Invoice, and_(AuditLog.resource_id == Invoice.id, Invoice.org_id == org_id))
+        .where(
+            AuditLog.org_id == org_id,
+            AuditLog.action.like("refund.%"),
+        )
+    )
+
+    if is_staff:
+        if customer_id is not None:
+            stmt = stmt.where(Invoice.customer_id == customer_id)
+    else:
+        resolved_customer_id = await _resolve_customer_id_for_user(db, user_id=user_id, org_id=org_id)
+        if customer_id is not None and (not resolved_customer_id or customer_id != resolved_customer_id):
+            raise BillingForbiddenError("Customers cannot view another customer's refund history")
+        if not resolved_customer_id:
+            stmt = stmt.where(false())
+        else:
+            stmt = stmt.where(Invoice.customer_id == resolved_customer_id)
+
+    if invoice_id is not None:
+        stmt = stmt.where(AuditLog.resource_id == invoice_id)
+    if action and action.strip():
+        stmt = stmt.where(AuditLog.action == action.strip())
+
+    applied_filters = canonicalize_filters(
+        {
+            "customer_id": customer_id if is_staff else None,
+            "invoice_id": invoice_id,
+            "action": action,
+        }
+    )
+    scope_hash = compute_scope_hash(
+        org_id=org_id,
+        user_id=user_id,
+        customer_id=resolved_customer_id,
+        permissions=[p for p in permissions if p in _BILLING_SCOPE_PERMS],
+    )
+    return await paginate_keyset_query(
+        db=db,
+        base_stmt=stmt,
+        count_stmt=stmt.with_only_columns(func.count(AuditLog.id)).order_by(None),
+        resource="refund_history",
+        org_id=org_id,
+        user_id=user_id,
+        scope_hash=scope_hash,
+        sort_order=validated_sort,
+        sort_specs=sort_specs,
+        applied_filters=applied_filters,
+        page_size=effective_page_size,
+        cursor=cursor,
+        include_total=include_total,
+        key_extractor=lambda row: [row[0].created_at, row[0].id],
+        item_serializer=_serialize_refund_history_row,
+        tuple_rows=True,
+    )
 
 
 async def get_invoice_details(

@@ -150,3 +150,21 @@ class PaymentCallbackRequest(BaseModel):
     status: Literal["succeeded", "failed"]
     amount: Decimal = Field(..., gt=Decimal("0.00"))
     currency: str = Field(default="USD", min_length=3, max_length=10)
+
+
+class RefundHistoryItemResponse(BaseModel):
+    """Paginated refund lifecycle audit item scoped to tenant and billing RBAC."""
+
+    id: uuid.UUID
+    org_id: uuid.UUID
+    invoice_id: Optional[uuid.UUID] = None
+    customer_id: Optional[uuid.UUID] = None
+    actor_id: Optional[uuid.UUID] = None
+    action: str
+    amount: Optional[Decimal] = None
+    currency: str = "USD"
+    reason: Optional[str] = None
+    invoice_status: Optional[str] = None
+    product_name: Optional[str] = None
+    idempotency_key: Optional[str] = None
+    created_at: datetime

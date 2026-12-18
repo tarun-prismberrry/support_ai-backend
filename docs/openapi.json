@@ -521,7 +521,7 @@
           "Tickets"
         ],
         "summary": "List Or Search Tickets",
-        "description": "List or search tickets. Staff sees all org tickets; customers see only their own.",
+        "description": "List or search tickets using deterministic keyset cursor pagination.\nStaff sees all org tickets (enriched with customer info); customers see only their own.",
         "operationId": "list_or_search_tickets_api_v1_tickets_get",
         "security": [
           {
@@ -602,6 +602,25 @@
             "description": "Filter by category"
           },
           {
+            "name": "customer_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter by customer UUID (staff only)",
+              "title": "Customer Id"
+            },
+            "description": "Filter by customer UUID (staff only)"
+          },
+          {
             "name": "assigned_agent_id",
             "in": "query",
             "required": false,
@@ -633,27 +652,170 @@
             "description": "When true, return only unassigned tickets"
           },
           {
+            "name": "channel",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter by channel",
+              "title": "Channel"
+            },
+            "description": "Filter by channel"
+          },
+          {
+            "name": "product_name",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter by product name substring",
+              "title": "Product Name"
+            },
+            "description": "Filter by product name substring"
+          },
+          {
+            "name": "created_after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter created_at >= ISO timestamp",
+              "title": "Created After"
+            },
+            "description": "Filter created_at >= ISO timestamp"
+          },
+          {
+            "name": "created_before",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter created_at <= ISO timestamp",
+              "title": "Created Before"
+            },
+            "description": "Filter created_at <= ISO timestamp"
+          },
+          {
+            "name": "sort_order",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "created_at_desc | created_at_asc | updated_at_desc | updated_at_asc",
+              "default": "created_at_desc",
+              "title": "Sort Order"
+            },
+            "description": "created_at_desc | created_at_asc | updated_at_desc | updated_at_asc"
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Opaque keyset pagination cursor",
+              "title": "Cursor"
+            },
+            "description": "Opaque keyset pagination cursor"
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Items per page (default 10, max configurable)",
+              "title": "Page Size"
+            },
+            "description": "Items per page (default 10, max configurable)"
+          },
+          {
             "name": "limit",
             "in": "query",
             "required": false,
             "schema": {
-              "type": "integer",
-              "maximum": 50,
-              "minimum": 1,
-              "default": 10,
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Deprecated alias for page_size",
               "title": "Limit"
-            }
+            },
+            "description": "Deprecated alias for page_size"
           },
           {
-            "name": "offset",
+            "name": "include_total",
             "in": "query",
             "required": false,
             "schema": {
-              "type": "integer",
-              "minimum": 0,
-              "default": 0,
-              "title": "Offset"
-            }
+              "type": "boolean",
+              "description": "Include bounded total_count metadata",
+              "default": true,
+              "title": "Include Total"
+            },
+            "description": "Include bounded total_count metadata"
+          },
+          {
+            "name": "force_recount",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Bypass short count cache and recompute COUNT(*)",
+              "default": false,
+              "title": "Force Recount"
+            },
+            "description": "Bypass short count cache and recompute COUNT(*)"
           }
         ],
         "responses": {
@@ -662,11 +824,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/TicketResponse"
-                  },
-                  "title": "Response List Or Search Tickets Api V1 Tickets Get"
+                  "$ref": "#/components/schemas/PaginatedResponse_TicketResponse_"
                 }
               }
             }
@@ -713,6 +871,667 @@
                 "schema": {
                   "$ref": "#/components/schemas/TicketResponse"
                 }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tickets/count": {
+      "get": {
+        "tags": [
+          "Tickets"
+        ],
+        "summary": "Count Tickets",
+        "description": "Execute an authorized COUNT(*) query matching the caller's RBAC scope and filters.",
+        "operationId": "count_tickets_api_v1_tickets_count_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "query",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Query"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "name": "priority",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Priority"
+            }
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Category"
+            }
+          },
+          {
+            "name": "customer_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Customer Id"
+            }
+          },
+          {
+            "name": "assigned_agent_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Assigned Agent Id"
+            }
+          },
+          {
+            "name": "unassigned",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Unassigned"
+            }
+          },
+          {
+            "name": "channel",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Channel"
+            }
+          },
+          {
+            "name": "product_name",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Product Name"
+            }
+          },
+          {
+            "name": "created_after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Created After"
+            }
+          },
+          {
+            "name": "created_before",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Created Before"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TicketCountResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tickets/summary": {
+      "get": {
+        "tags": [
+          "Tickets"
+        ],
+        "summary": "Summarize Tickets",
+        "description": "Compute database-level GROUP BY ticket counts without loading rows into memory.",
+        "operationId": "summarize_tickets_api_v1_tickets_summary_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "query",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Query"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "name": "priority",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Priority"
+            }
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Category"
+            }
+          },
+          {
+            "name": "customer_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Customer Id"
+            }
+          },
+          {
+            "name": "assigned_agent_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Assigned Agent Id"
+            }
+          },
+          {
+            "name": "unassigned",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Unassigned"
+            }
+          },
+          {
+            "name": "channel",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Channel"
+            }
+          },
+          {
+            "name": "product_name",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Product Name"
+            }
+          },
+          {
+            "name": "created_after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Created After"
+            }
+          },
+          {
+            "name": "created_before",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Created Before"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TicketSummaryResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tickets/export": {
+      "get": {
+        "tags": [
+          "Tickets"
+        ],
+        "summary": "Export Tickets",
+        "description": "Stream authorized tickets in keyset batches up to configured export row bound.",
+        "operationId": "export_tickets_api_v1_tickets_export_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "format",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "csv",
+                "json"
+              ],
+              "type": "string",
+              "default": "csv",
+              "title": "Format"
+            }
+          },
+          {
+            "name": "query",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Query"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "name": "priority",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Priority"
+            }
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Category"
+            }
+          },
+          {
+            "name": "customer_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Customer Id"
+            }
+          },
+          {
+            "name": "assigned_agent_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Assigned Agent Id"
+            }
+          },
+          {
+            "name": "unassigned",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Unassigned"
+            }
+          },
+          {
+            "name": "channel",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Channel"
+            }
+          },
+          {
+            "name": "product_name",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Product Name"
+            }
+          },
+          {
+            "name": "created_after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Created After"
+            }
+          },
+          {
+            "name": "created_before",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Created Before"
+            }
+          },
+          {
+            "name": "sort_order",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "created_at_desc",
+              "title": "Sort Order"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
               }
             }
           },
@@ -1017,7 +1836,7 @@
           "Tickets"
         ],
         "summary": "List Ticket Messages",
-        "description": "List public dialogue messages in a ticket.",
+        "description": "List public dialogue messages in a ticket with cursor-based keyset pagination.",
         "operationId": "list_ticket_messages_api_v1_tickets__ticket_id__messages_get",
         "security": [
           {
@@ -1034,6 +1853,80 @@
               "format": "uuid",
               "title": "Ticket Id"
             }
+          },
+          {
+            "name": "sort_order",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "created_at_asc | created_at_desc",
+              "default": "created_at_asc",
+              "title": "Sort Order"
+            },
+            "description": "created_at_asc | created_at_desc"
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Opaque keyset pagination cursor",
+              "title": "Cursor"
+            },
+            "description": "Opaque keyset pagination cursor"
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Page Size"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "include_total",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Include Total"
+            }
           }
         ],
         "responses": {
@@ -1042,11 +1935,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/TicketMessageResponse"
-                  },
-                  "title": "Response List Ticket Messages Api V1 Tickets  Ticket Id  Messages Get"
+                  "$ref": "#/components/schemas/PaginatedResponse_TicketMessageResponse_"
                 }
               }
             }
@@ -1127,7 +2016,7 @@
           "Internal Notes"
         ],
         "summary": "List Internal Notes",
-        "description": "Retrieve internal staff notes. Strictly forbidden to customers.",
+        "description": "Retrieve internal staff notes with cursor-based keyset pagination.\nStrictly forbidden to customers.",
         "operationId": "list_internal_notes_api_v1_tickets__ticket_id__notes_get",
         "security": [
           {
@@ -1144,6 +2033,80 @@
               "format": "uuid",
               "title": "Ticket Id"
             }
+          },
+          {
+            "name": "sort_order",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "created_at_asc | created_at_desc",
+              "default": "created_at_asc",
+              "title": "Sort Order"
+            },
+            "description": "created_at_asc | created_at_desc"
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Opaque keyset pagination cursor",
+              "title": "Cursor"
+            },
+            "description": "Opaque keyset pagination cursor"
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Page Size"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "include_total",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Include Total"
+            }
           }
         ],
         "responses": {
@@ -1152,11 +2115,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/TicketNoteResponse"
-                  },
-                  "title": "Response List Internal Notes Api V1 Tickets  Ticket Id  Notes Get"
+                  "$ref": "#/components/schemas/PaginatedResponse_TicketNoteResponse_"
                 }
               }
             }
@@ -1237,7 +2196,7 @@
           "Invoices & Billing"
         ],
         "summary": "List Invoices",
-        "description": "List invoices for the caller's organization (staff sees org; customers see own).",
+        "description": "List invoices for the caller's organization with cursor-based keyset pagination.",
         "operationId": "list_invoices_api_v1_invoices_get",
         "security": [
           {
@@ -1265,26 +2224,132 @@
             "description": "Filter by customer ID (staff only)"
           },
           {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter by invoice status",
+              "title": "Status"
+            },
+            "description": "Filter by invoice status"
+          },
+          {
+            "name": "ticket_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter by linked ticket UUID",
+              "title": "Ticket Id"
+            },
+            "description": "Filter by linked ticket UUID"
+          },
+          {
+            "name": "query",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Case-insensitive filter on product_name",
+              "title": "Query"
+            },
+            "description": "Case-insensitive filter on product_name"
+          },
+          {
+            "name": "sort_order",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "created_at_desc | created_at_asc | amount_desc | amount_asc",
+              "default": "created_at_desc",
+              "title": "Sort Order"
+            },
+            "description": "created_at_desc | created_at_asc | amount_desc | amount_asc"
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Opaque keyset pagination cursor",
+              "title": "Cursor"
+            },
+            "description": "Opaque keyset pagination cursor"
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Page Size"
+            }
+          },
+          {
             "name": "limit",
             "in": "query",
             "required": false,
             "schema": {
-              "type": "integer",
-              "maximum": 50,
-              "minimum": 1,
-              "default": 10,
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
               "title": "Limit"
             }
           },
           {
-            "name": "offset",
+            "name": "include_total",
             "in": "query",
             "required": false,
             "schema": {
-              "type": "integer",
-              "minimum": 0,
-              "default": 0,
-              "title": "Offset"
+              "type": "boolean",
+              "default": true,
+              "title": "Include Total"
             }
           }
         ],
@@ -1294,11 +2359,176 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/InvoiceResponse"
-                  },
-                  "title": "Response List Invoices Api V1 Invoices Get"
+                  "$ref": "#/components/schemas/PaginatedResponse_InvoiceResponse_"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/invoices/refund-history": {
+      "get": {
+        "tags": [
+          "Invoices & Billing"
+        ],
+        "summary": "List Refund History",
+        "description": "List paginated refund lifecycle audit history scoped to tenant and billing ownership.",
+        "operationId": "list_refund_history_api_v1_invoices_refund_history_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "customer_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter by customer UUID (staff only)",
+              "title": "Customer Id"
+            },
+            "description": "Filter by customer UUID (staff only)"
+          },
+          {
+            "name": "invoice_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter by invoice UUID",
+              "title": "Invoice Id"
+            },
+            "description": "Filter by invoice UUID"
+          },
+          {
+            "name": "action",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter by exact refund action (e.g. refund.issue)",
+              "title": "Action"
+            },
+            "description": "Filter by exact refund action (e.g. refund.issue)"
+          },
+          {
+            "name": "sort_order",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "created_at_desc | created_at_asc",
+              "default": "created_at_desc",
+              "title": "Sort Order"
+            },
+            "description": "created_at_desc | created_at_asc"
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Opaque keyset pagination cursor",
+              "title": "Cursor"
+            },
+            "description": "Opaque keyset pagination cursor"
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Page Size"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "include_total",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Include Total"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaginatedResponse_RefundHistoryItemResponse_"
                 }
               }
             }
@@ -2059,7 +3289,7 @@
           "Customers"
         ],
         "summary": "List Or Search Customers",
-        "description": "List or search customer profiles within the caller's organization.\nStrictly guarded by 'ticket.read:org' (staff-only).",
+        "description": "List or search customer profiles within the caller's organization using cursor pagination.\nStrictly guarded by 'ticket.read:org' (staff-only).",
         "operationId": "list_or_search_customers_api_v1_customers_get",
         "security": [
           {
@@ -2086,26 +3316,77 @@
             "description": "Search by name, email, or phone"
           },
           {
+            "name": "sort_order",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "created_at_desc | created_at_asc | name_asc",
+              "default": "created_at_desc",
+              "title": "Sort Order"
+            },
+            "description": "created_at_desc | created_at_asc | name_asc"
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Opaque keyset pagination cursor",
+              "title": "Cursor"
+            },
+            "description": "Opaque keyset pagination cursor"
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Page Size"
+            }
+          },
+          {
             "name": "limit",
             "in": "query",
             "required": false,
             "schema": {
-              "type": "integer",
-              "maximum": 50,
-              "minimum": 1,
-              "default": 10,
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
               "title": "Limit"
             }
           },
           {
-            "name": "offset",
+            "name": "include_total",
             "in": "query",
             "required": false,
             "schema": {
-              "type": "integer",
-              "minimum": 0,
-              "default": 0,
-              "title": "Offset"
+              "type": "boolean",
+              "default": true,
+              "title": "Include Total"
             }
           }
         ],
@@ -2115,11 +3396,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/CustomerResponse"
-                  },
-                  "title": "Response List Or Search Customers Api V1 Customers Get"
+                  "$ref": "#/components/schemas/PaginatedResponse_CustomerResponse_"
                 }
               }
             }
@@ -2294,7 +3571,7 @@
           "Knowledge Base"
         ],
         "summary": "List Kb Articles",
-        "description": "List Knowledge Base article chunks scoped to caller's org and authorized_kb_tiers.",
+        "description": "List Knowledge Base article chunks with cursor-based keyset pagination.",
         "operationId": "list_kb_articles_api_v1_kb_get",
         "security": [
           {
@@ -2363,26 +3640,77 @@
             "description": "Filter chunks by parent document UUID"
           },
           {
+            "name": "sort_order",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "chunk_index_asc | created_at_desc | created_at_asc",
+              "default": "chunk_index_asc",
+              "title": "Sort Order"
+            },
+            "description": "chunk_index_asc | created_at_desc | created_at_asc"
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Opaque keyset pagination cursor",
+              "title": "Cursor"
+            },
+            "description": "Opaque keyset pagination cursor"
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Page Size"
+            }
+          },
+          {
             "name": "limit",
             "in": "query",
             "required": false,
             "schema": {
-              "type": "integer",
-              "maximum": 100,
-              "minimum": 1,
-              "default": 20,
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
               "title": "Limit"
             }
           },
           {
-            "name": "offset",
+            "name": "include_total",
             "in": "query",
             "required": false,
             "schema": {
-              "type": "integer",
-              "minimum": 0,
-              "default": 0,
-              "title": "Offset"
+              "type": "boolean",
+              "default": true,
+              "title": "Include Total"
             }
           }
         ],
@@ -2392,11 +3720,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/KnowledgeBaseArticleResponse"
-                  },
-                  "title": "Response List Kb Articles Api V1 Kb Get"
+                  "$ref": "#/components/schemas/PaginatedResponse_KnowledgeBaseArticleResponse_"
                 }
               }
             }
@@ -2640,26 +3964,95 @@
             "description": "Filter by visibility tier"
           },
           {
+            "name": "query",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Case-insensitive document title filter",
+              "title": "Query"
+            },
+            "description": "Case-insensitive document title filter"
+          },
+          {
+            "name": "sort_order",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "updated_at_desc | updated_at_asc | title_asc",
+              "default": "updated_at_desc",
+              "title": "Sort Order"
+            },
+            "description": "updated_at_desc | updated_at_asc | title_asc"
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Opaque pagination cursor",
+              "title": "Cursor"
+            },
+            "description": "Opaque pagination cursor"
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Page Size"
+            }
+          },
+          {
             "name": "limit",
             "in": "query",
             "required": false,
             "schema": {
-              "type": "integer",
-              "maximum": 100,
-              "minimum": 1,
-              "default": 50,
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
               "title": "Limit"
             }
           },
           {
-            "name": "offset",
+            "name": "include_total",
             "in": "query",
             "required": false,
             "schema": {
-              "type": "integer",
-              "minimum": 0,
-              "default": 0,
-              "title": "Offset"
+              "type": "boolean",
+              "default": true,
+              "title": "Include Total"
             }
           }
         ],
@@ -2669,11 +4062,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/RagDocumentStatusResponse"
-                  },
-                  "title": "Response List Kb Documents Api V1 Kb Documents Get"
+                  "$ref": "#/components/schemas/PaginatedResponse_RagDocumentStatusResponse_"
                 }
               }
             }
@@ -3061,13 +4450,85 @@
         ]
       }
     },
+    "/api/v1/orgs/domain-config": {
+      "get": {
+        "tags": [
+          "Organizations"
+        ],
+        "summary": "Get Domain Config",
+        "description": "Retrieve the caller organization's server-managed AI domain restriction configuration.",
+        "operationId": "get_domain_config_api_v1_orgs_domain_config_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrgDomainConfigResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "Organizations"
+        ],
+        "summary": "Put Domain Config",
+        "description": "Update the caller organization's AI domain restriction config (Org Admin only).",
+        "operationId": "put_domain_config_api_v1_orgs_domain_config_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OrgDomainConfigUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrgDomainConfigResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/users": {
       "get": {
         "tags": [
           "Users"
         ],
         "summary": "List Users",
-        "description": "List users belonging to the caller's organization.",
+        "description": "List users belonging to the caller's organization with cursor-based keyset pagination.",
         "operationId": "list_users_api_v1_users_get",
         "security": [
           {
@@ -3131,26 +4592,77 @@
             "description": "Filter by assigned role UUID"
           },
           {
+            "name": "sort_order",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "created_at_desc | created_at_asc | name_asc",
+              "default": "created_at_desc",
+              "title": "Sort Order"
+            },
+            "description": "created_at_desc | created_at_asc | name_asc"
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Opaque keyset pagination cursor",
+              "title": "Cursor"
+            },
+            "description": "Opaque keyset pagination cursor"
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Page Size"
+            }
+          },
+          {
             "name": "limit",
             "in": "query",
             "required": false,
             "schema": {
-              "type": "integer",
-              "maximum": 100,
-              "minimum": 1,
-              "default": 20,
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
               "title": "Limit"
             }
           },
           {
-            "name": "offset",
+            "name": "include_total",
             "in": "query",
             "required": false,
             "schema": {
-              "type": "integer",
-              "minimum": 0,
-              "default": 0,
-              "title": "Offset"
+              "type": "boolean",
+              "default": true,
+              "title": "Include Total"
             }
           }
         ],
@@ -3160,11 +4672,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/UserResponse"
-                  },
-                  "title": "Response List Users Api V1 Users Get"
+                  "$ref": "#/components/schemas/PaginatedResponse_UserResponse_"
                 }
               }
             }
@@ -3441,7 +4949,7 @@
           "Audit Logs"
         ],
         "summary": "List Audit Logs",
-        "description": "List immutable audit log entries within the caller's organization.",
+        "description": "List immutable audit log entries within the caller's organization with keyset pagination.",
         "operationId": "list_audit_logs_api_v1_audit_logs_get",
         "security": [
           {
@@ -3524,26 +5032,77 @@
             "description": "Filter by acting user UUID"
           },
           {
+            "name": "sort_order",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "created_at_desc | created_at_asc",
+              "default": "created_at_desc",
+              "title": "Sort Order"
+            },
+            "description": "created_at_desc | created_at_asc"
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Opaque keyset pagination cursor",
+              "title": "Cursor"
+            },
+            "description": "Opaque keyset pagination cursor"
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Page Size"
+            }
+          },
+          {
             "name": "limit",
             "in": "query",
             "required": false,
             "schema": {
-              "type": "integer",
-              "maximum": 100,
-              "minimum": 1,
-              "default": 20,
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
               "title": "Limit"
             }
           },
           {
-            "name": "offset",
+            "name": "include_total",
             "in": "query",
             "required": false,
             "schema": {
-              "type": "integer",
-              "minimum": 0,
-              "default": 0,
-              "title": "Offset"
+              "type": "boolean",
+              "default": true,
+              "title": "Include Total"
             }
           }
         ],
@@ -3553,11 +5112,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/AuditLogResponse"
-                  },
-                  "title": "Response List Audit Logs Api V1 Audit Logs Get"
+                  "$ref": "#/components/schemas/PaginatedResponse_AuditLogResponse_"
                 }
               }
             }
@@ -4249,6 +5804,18 @@
           "message_order": {
             "type": "integer",
             "title": "Message Order"
+          },
+          "metadata": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Metadata"
           },
           "created_at": {
             "type": "string",
@@ -5273,6 +6840,236 @@
         "title": "LoginRequest",
         "description": "Credentials payload for POST /auth/login."
       },
+      "OrgDomainConfigResponse": {
+        "properties": {
+          "org_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Org Id"
+          },
+          "organization_description": {
+            "type": "string",
+            "title": "Organization Description"
+          },
+          "business_domain": {
+            "type": "string",
+            "title": "Business Domain"
+          },
+          "supported_products": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Supported Products"
+          },
+          "supported_services": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Supported Services"
+          },
+          "allowed_support_topics": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Allowed Support Topics"
+          },
+          "supported_integrations": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Supported Integrations"
+          },
+          "permitted_operations": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Permitted Operations"
+          },
+          "customer_refusal_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Customer Refusal Message"
+          },
+          "staff_refusal_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Staff Refusal Message"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "org_id",
+          "organization_description",
+          "business_domain",
+          "supported_products",
+          "supported_services",
+          "allowed_support_topics",
+          "supported_integrations",
+          "permitted_operations",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "OrgDomainConfigResponse",
+        "description": "Per-organization server-managed domain restriction configuration."
+      },
+      "OrgDomainConfigUpdate": {
+        "properties": {
+          "organization_description": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 1500
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Organization Description"
+          },
+          "business_domain": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 255,
+                "minLength": 2
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Business Domain"
+          },
+          "supported_products": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array",
+                "maxItems": 40
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Supported Products"
+          },
+          "supported_services": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array",
+                "maxItems": 40
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Supported Services"
+          },
+          "allowed_support_topics": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array",
+                "maxItems": 40
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allowed Support Topics"
+          },
+          "supported_integrations": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array",
+                "maxItems": 40
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Supported Integrations"
+          },
+          "permitted_operations": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array",
+                "maxItems": 40
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Permitted Operations"
+          },
+          "customer_refusal_message": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 500
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Customer Refusal Message"
+          },
+          "staff_refusal_message": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 500
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Staff Refusal Message"
+          }
+        },
+        "type": "object",
+        "title": "OrgDomainConfigUpdate",
+        "description": "Admin-only payload to update per-organization AI domain restriction config."
+      },
       "OrgRoutingSettingsResponse": {
         "properties": {
           "org_id": {
@@ -5362,6 +7159,906 @@
         "type": "object",
         "title": "OrgRoutingSettingsUpdate",
         "description": "Payload to update per-organization ticket routing settings."
+      },
+      "PaginatedResponse_AuditLogResponse_": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/AuditLogResponse"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "total_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total Count",
+            "description": "Exact count of matching authorized records when available within query timeout; null when unavailable."
+          },
+          "page_size": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Page Size",
+            "description": "Requested maximum number of items per page"
+          },
+          "returned_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Returned Count",
+            "description": "Actual number of items in this page"
+          },
+          "has_next": {
+            "type": "boolean",
+            "title": "Has Next",
+            "description": "Whether a subsequent page exists"
+          },
+          "has_previous": {
+            "type": "boolean",
+            "title": "Has Previous",
+            "description": "Whether a preceding page exists"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor",
+            "description": "Opaque integrity-protected cursor for the next page"
+          },
+          "previous_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Cursor",
+            "description": "Opaque integrity-protected cursor for the previous page"
+          },
+          "applied_filters": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Applied Filters",
+            "description": "Normalized filters active for this result set"
+          },
+          "sort_order": {
+            "type": "string",
+            "title": "Sort Order",
+            "description": "Deterministic sort specification applied"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items",
+          "page_size",
+          "returned_count",
+          "has_next",
+          "has_previous",
+          "sort_order"
+        ],
+        "title": "PaginatedResponse[AuditLogResponse]"
+      },
+      "PaginatedResponse_CustomerResponse_": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/CustomerResponse"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "total_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total Count",
+            "description": "Exact count of matching authorized records when available within query timeout; null when unavailable."
+          },
+          "page_size": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Page Size",
+            "description": "Requested maximum number of items per page"
+          },
+          "returned_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Returned Count",
+            "description": "Actual number of items in this page"
+          },
+          "has_next": {
+            "type": "boolean",
+            "title": "Has Next",
+            "description": "Whether a subsequent page exists"
+          },
+          "has_previous": {
+            "type": "boolean",
+            "title": "Has Previous",
+            "description": "Whether a preceding page exists"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor",
+            "description": "Opaque integrity-protected cursor for the next page"
+          },
+          "previous_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Cursor",
+            "description": "Opaque integrity-protected cursor for the previous page"
+          },
+          "applied_filters": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Applied Filters",
+            "description": "Normalized filters active for this result set"
+          },
+          "sort_order": {
+            "type": "string",
+            "title": "Sort Order",
+            "description": "Deterministic sort specification applied"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items",
+          "page_size",
+          "returned_count",
+          "has_next",
+          "has_previous",
+          "sort_order"
+        ],
+        "title": "PaginatedResponse[CustomerResponse]"
+      },
+      "PaginatedResponse_InvoiceResponse_": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/InvoiceResponse"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "total_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total Count",
+            "description": "Exact count of matching authorized records when available within query timeout; null when unavailable."
+          },
+          "page_size": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Page Size",
+            "description": "Requested maximum number of items per page"
+          },
+          "returned_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Returned Count",
+            "description": "Actual number of items in this page"
+          },
+          "has_next": {
+            "type": "boolean",
+            "title": "Has Next",
+            "description": "Whether a subsequent page exists"
+          },
+          "has_previous": {
+            "type": "boolean",
+            "title": "Has Previous",
+            "description": "Whether a preceding page exists"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor",
+            "description": "Opaque integrity-protected cursor for the next page"
+          },
+          "previous_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Cursor",
+            "description": "Opaque integrity-protected cursor for the previous page"
+          },
+          "applied_filters": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Applied Filters",
+            "description": "Normalized filters active for this result set"
+          },
+          "sort_order": {
+            "type": "string",
+            "title": "Sort Order",
+            "description": "Deterministic sort specification applied"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items",
+          "page_size",
+          "returned_count",
+          "has_next",
+          "has_previous",
+          "sort_order"
+        ],
+        "title": "PaginatedResponse[InvoiceResponse]"
+      },
+      "PaginatedResponse_KnowledgeBaseArticleResponse_": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/KnowledgeBaseArticleResponse"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "total_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total Count",
+            "description": "Exact count of matching authorized records when available within query timeout; null when unavailable."
+          },
+          "page_size": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Page Size",
+            "description": "Requested maximum number of items per page"
+          },
+          "returned_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Returned Count",
+            "description": "Actual number of items in this page"
+          },
+          "has_next": {
+            "type": "boolean",
+            "title": "Has Next",
+            "description": "Whether a subsequent page exists"
+          },
+          "has_previous": {
+            "type": "boolean",
+            "title": "Has Previous",
+            "description": "Whether a preceding page exists"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor",
+            "description": "Opaque integrity-protected cursor for the next page"
+          },
+          "previous_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Cursor",
+            "description": "Opaque integrity-protected cursor for the previous page"
+          },
+          "applied_filters": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Applied Filters",
+            "description": "Normalized filters active for this result set"
+          },
+          "sort_order": {
+            "type": "string",
+            "title": "Sort Order",
+            "description": "Deterministic sort specification applied"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items",
+          "page_size",
+          "returned_count",
+          "has_next",
+          "has_previous",
+          "sort_order"
+        ],
+        "title": "PaginatedResponse[KnowledgeBaseArticleResponse]"
+      },
+      "PaginatedResponse_RagDocumentStatusResponse_": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RagDocumentStatusResponse"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "total_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total Count",
+            "description": "Exact count of matching authorized records when available within query timeout; null when unavailable."
+          },
+          "page_size": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Page Size",
+            "description": "Requested maximum number of items per page"
+          },
+          "returned_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Returned Count",
+            "description": "Actual number of items in this page"
+          },
+          "has_next": {
+            "type": "boolean",
+            "title": "Has Next",
+            "description": "Whether a subsequent page exists"
+          },
+          "has_previous": {
+            "type": "boolean",
+            "title": "Has Previous",
+            "description": "Whether a preceding page exists"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor",
+            "description": "Opaque integrity-protected cursor for the next page"
+          },
+          "previous_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Cursor",
+            "description": "Opaque integrity-protected cursor for the previous page"
+          },
+          "applied_filters": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Applied Filters",
+            "description": "Normalized filters active for this result set"
+          },
+          "sort_order": {
+            "type": "string",
+            "title": "Sort Order",
+            "description": "Deterministic sort specification applied"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items",
+          "page_size",
+          "returned_count",
+          "has_next",
+          "has_previous",
+          "sort_order"
+        ],
+        "title": "PaginatedResponse[RagDocumentStatusResponse]"
+      },
+      "PaginatedResponse_RefundHistoryItemResponse_": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RefundHistoryItemResponse"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "total_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total Count",
+            "description": "Exact count of matching authorized records when available within query timeout; null when unavailable."
+          },
+          "page_size": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Page Size",
+            "description": "Requested maximum number of items per page"
+          },
+          "returned_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Returned Count",
+            "description": "Actual number of items in this page"
+          },
+          "has_next": {
+            "type": "boolean",
+            "title": "Has Next",
+            "description": "Whether a subsequent page exists"
+          },
+          "has_previous": {
+            "type": "boolean",
+            "title": "Has Previous",
+            "description": "Whether a preceding page exists"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor",
+            "description": "Opaque integrity-protected cursor for the next page"
+          },
+          "previous_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Cursor",
+            "description": "Opaque integrity-protected cursor for the previous page"
+          },
+          "applied_filters": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Applied Filters",
+            "description": "Normalized filters active for this result set"
+          },
+          "sort_order": {
+            "type": "string",
+            "title": "Sort Order",
+            "description": "Deterministic sort specification applied"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items",
+          "page_size",
+          "returned_count",
+          "has_next",
+          "has_previous",
+          "sort_order"
+        ],
+        "title": "PaginatedResponse[RefundHistoryItemResponse]"
+      },
+      "PaginatedResponse_TicketMessageResponse_": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/TicketMessageResponse"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "total_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total Count",
+            "description": "Exact count of matching authorized records when available within query timeout; null when unavailable."
+          },
+          "page_size": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Page Size",
+            "description": "Requested maximum number of items per page"
+          },
+          "returned_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Returned Count",
+            "description": "Actual number of items in this page"
+          },
+          "has_next": {
+            "type": "boolean",
+            "title": "Has Next",
+            "description": "Whether a subsequent page exists"
+          },
+          "has_previous": {
+            "type": "boolean",
+            "title": "Has Previous",
+            "description": "Whether a preceding page exists"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor",
+            "description": "Opaque integrity-protected cursor for the next page"
+          },
+          "previous_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Cursor",
+            "description": "Opaque integrity-protected cursor for the previous page"
+          },
+          "applied_filters": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Applied Filters",
+            "description": "Normalized filters active for this result set"
+          },
+          "sort_order": {
+            "type": "string",
+            "title": "Sort Order",
+            "description": "Deterministic sort specification applied"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items",
+          "page_size",
+          "returned_count",
+          "has_next",
+          "has_previous",
+          "sort_order"
+        ],
+        "title": "PaginatedResponse[TicketMessageResponse]"
+      },
+      "PaginatedResponse_TicketNoteResponse_": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/TicketNoteResponse"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "total_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total Count",
+            "description": "Exact count of matching authorized records when available within query timeout; null when unavailable."
+          },
+          "page_size": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Page Size",
+            "description": "Requested maximum number of items per page"
+          },
+          "returned_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Returned Count",
+            "description": "Actual number of items in this page"
+          },
+          "has_next": {
+            "type": "boolean",
+            "title": "Has Next",
+            "description": "Whether a subsequent page exists"
+          },
+          "has_previous": {
+            "type": "boolean",
+            "title": "Has Previous",
+            "description": "Whether a preceding page exists"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor",
+            "description": "Opaque integrity-protected cursor for the next page"
+          },
+          "previous_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Cursor",
+            "description": "Opaque integrity-protected cursor for the previous page"
+          },
+          "applied_filters": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Applied Filters",
+            "description": "Normalized filters active for this result set"
+          },
+          "sort_order": {
+            "type": "string",
+            "title": "Sort Order",
+            "description": "Deterministic sort specification applied"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items",
+          "page_size",
+          "returned_count",
+          "has_next",
+          "has_previous",
+          "sort_order"
+        ],
+        "title": "PaginatedResponse[TicketNoteResponse]"
+      },
+      "PaginatedResponse_TicketResponse_": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/TicketResponse"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "total_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total Count",
+            "description": "Exact count of matching authorized records when available within query timeout; null when unavailable."
+          },
+          "page_size": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Page Size",
+            "description": "Requested maximum number of items per page"
+          },
+          "returned_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Returned Count",
+            "description": "Actual number of items in this page"
+          },
+          "has_next": {
+            "type": "boolean",
+            "title": "Has Next",
+            "description": "Whether a subsequent page exists"
+          },
+          "has_previous": {
+            "type": "boolean",
+            "title": "Has Previous",
+            "description": "Whether a preceding page exists"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor",
+            "description": "Opaque integrity-protected cursor for the next page"
+          },
+          "previous_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Cursor",
+            "description": "Opaque integrity-protected cursor for the previous page"
+          },
+          "applied_filters": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Applied Filters",
+            "description": "Normalized filters active for this result set"
+          },
+          "sort_order": {
+            "type": "string",
+            "title": "Sort Order",
+            "description": "Deterministic sort specification applied"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items",
+          "page_size",
+          "returned_count",
+          "has_next",
+          "has_previous",
+          "sort_order"
+        ],
+        "title": "PaginatedResponse[TicketResponse]"
+      },
+      "PaginatedResponse_UserResponse_": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/UserResponse"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "total_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total Count",
+            "description": "Exact count of matching authorized records when available within query timeout; null when unavailable."
+          },
+          "page_size": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Page Size",
+            "description": "Requested maximum number of items per page"
+          },
+          "returned_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Returned Count",
+            "description": "Actual number of items in this page"
+          },
+          "has_next": {
+            "type": "boolean",
+            "title": "Has Next",
+            "description": "Whether a subsequent page exists"
+          },
+          "has_previous": {
+            "type": "boolean",
+            "title": "Has Previous",
+            "description": "Whether a preceding page exists"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor",
+            "description": "Opaque integrity-protected cursor for the next page"
+          },
+          "previous_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Cursor",
+            "description": "Opaque integrity-protected cursor for the previous page"
+          },
+          "applied_filters": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Applied Filters",
+            "description": "Normalized filters active for this result set"
+          },
+          "sort_order": {
+            "type": "string",
+            "title": "Sort Order",
+            "description": "Deterministic sort specification applied"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items",
+          "page_size",
+          "returned_count",
+          "has_next",
+          "has_previous",
+          "sort_order"
+        ],
+        "title": "PaginatedResponse[UserResponse]"
       },
       "PermissionResponse": {
         "properties": {
@@ -5754,6 +8451,134 @@
         ],
         "title": "ReconcileRefundRequest",
         "description": "Payload to reconcile an uncertain or timed-out refund attempt with the payment provider."
+      },
+      "RefundHistoryItemResponse": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "org_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Org Id"
+          },
+          "invoice_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Invoice Id"
+          },
+          "customer_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Customer Id"
+          },
+          "actor_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Actor Id"
+          },
+          "action": {
+            "type": "string",
+            "title": "Action"
+          },
+          "amount": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Amount"
+          },
+          "currency": {
+            "type": "string",
+            "title": "Currency",
+            "default": "USD"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "invoice_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Invoice Status"
+          },
+          "product_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Product Name"
+          },
+          "idempotency_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idempotency Key"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "org_id",
+          "action",
+          "created_at"
+        ],
+        "title": "RefundHistoryItemResponse",
+        "description": "Paginated refund lifecycle audit item scoped to tenant and billing RBAC."
       },
       "RefundRequest": {
         "properties": {
@@ -6207,6 +9032,34 @@
         "title": "TicketAutoAssignRequest",
         "description": "Optional payload for manual/re-run automatic ticket assignment."
       },
+      "TicketCountResponse": {
+        "properties": {
+          "total_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total Count"
+          },
+          "exact": {
+            "type": "boolean",
+            "title": "Exact",
+            "default": true
+          },
+          "applied_filters": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Applied Filters"
+          }
+        },
+        "type": "object",
+        "title": "TicketCountResponse",
+        "description": "Authorized COUNT query response matching applied filters."
+      },
       "TicketCreate": {
         "properties": {
           "title": {
@@ -6456,6 +9309,28 @@
             ],
             "title": "Assigned Agent Id"
           },
+          "customer_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Customer Name"
+          },
+          "customer_email": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Customer Email"
+          },
           "title": {
             "type": "string",
             "title": "Title"
@@ -6592,6 +9467,76 @@
         ],
         "title": "TicketStatusUpdate",
         "description": "Payload for updating ticket lifecycle status (CONTRACTS.md Section 6.4)."
+      },
+      "TicketSummaryResponse": {
+        "properties": {
+          "total_count": {
+            "type": "integer",
+            "title": "Total Count",
+            "default": 0
+          },
+          "open_count": {
+            "type": "integer",
+            "title": "Open Count",
+            "default": 0
+          },
+          "in_progress_count": {
+            "type": "integer",
+            "title": "In Progress Count",
+            "default": 0
+          },
+          "resolved_count": {
+            "type": "integer",
+            "title": "Resolved Count",
+            "default": 0
+          },
+          "closed_count": {
+            "type": "integer",
+            "title": "Closed Count",
+            "default": 0
+          },
+          "unassigned_count": {
+            "type": "integer",
+            "title": "Unassigned Count",
+            "default": 0
+          },
+          "by_status": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "By Status"
+          },
+          "by_priority": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "By Priority"
+          },
+          "by_category": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "By Category"
+          },
+          "by_channel": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "By Channel"
+          },
+          "applied_filters": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Applied Filters"
+          }
+        },
+        "type": "object",
+        "title": "TicketSummaryResponse",
+        "description": "Authorized aggregate ticket summary across status, priority, category, and channel."
       },
       "TokenResponse": {
         "properties": {

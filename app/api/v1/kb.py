@@ -21,6 +21,7 @@ from app.core.dependencies import (
     require_any_permission,
 )
 from app.models.rag import KnowledgeBaseArticle
+from app.schemas.pagination import PaginatedResponse
 from app.schemas.rag import (
     AccessLevel,
     KnowledgeBaseArticleCreate,
@@ -100,29 +101,36 @@ async def _read_bounded_pdf(file: UploadFile) -> bytes:
 
 @router.get(
     "",
-    response_model=list[KnowledgeBaseArticleResponse],
+    response_model=PaginatedResponse[KnowledgeBaseArticleResponse],
     status_code=status.HTTP_200_OK,
 )
 async def list_kb_articles(
     query: Optional[str] = Query(None, description="Case-insensitive keyword filter on title/content"),
     access_level: Optional[AccessLevel] = Query(None, description="Filter by visibility tier"),
     document_id: Optional[uuid.UUID] = Query(None, description="Filter chunks by parent document UUID"),
-    limit: int = Query(20, ge=1, le=100),
-    offset: int = Query(0, ge=0),
+    sort_order: str = Query("chunk_index_asc", description="chunk_index_asc | created_at_desc | created_at_asc"),
+    cursor: Optional[str] = Query(None, description="Opaque keyset pagination cursor"),
+    page_size: Optional[int] = Query(None, ge=1),
+    limit: Optional[int] = Query(None, ge=1),
+    include_total: bool = Query(True),
     current_user: UserContext = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> list[KnowledgeBaseArticle]:
-    """List Knowledge Base article chunks scoped to caller's org and authorized_kb_tiers."""
+) -> PaginatedResponse[KnowledgeBaseArticleResponse]:
+    """List Knowledge Base article chunks with cursor-based keyset pagination."""
     try:
         return await kb_service.list_articles(
             db,
             org_id=current_user.org_id,
+            user_id=current_user.user_id,
             authorized_kb_tiers=current_user.authorized_kb_tiers,
             query=query,
             access_level=access_level,
             document_id=document_id,
+            sort_order=sort_order,
+            cursor=cursor,
+            page_size=page_size,
             limit=limit,
-            offset=offset,
+            include_total=include_total,
         )
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
@@ -241,16 +249,20 @@ async def get_kb_ingestion_job_status(
 
 @router.get(
     "/documents",
-    response_model=list[RagDocumentStatusResponse],
+    response_model=PaginatedResponse[RagDocumentStatusResponse],
     status_code=status.HTTP_200_OK,
 )
 async def list_kb_documents(
     access_level: Optional[AccessLevel] = Query(None, description="Filter by visibility tier"),
-    limit: int = Query(50, ge=1, le=100),
-    offset: int = Query(0, ge=0),
+    query: Optional[str] = Query(None, description="Case-insensitive document title filter"),
+    sort_order: str = Query("updated_at_desc", description="updated_at_desc | updated_at_asc | title_asc"),
+    cursor: Optional[str] = Query(None, description="Opaque pagination cursor"),
+    page_size: Optional[int] = Query(None, ge=1),
+    limit: Optional[int] = Query(None, ge=1),
+    include_total: bool = Query(True),
     current_user: UserContext = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> list[RagDocumentStatusResponse]:
+) -> PaginatedResponse[RagDocumentStatusResponse]:
     """List Knowledge Base documents scoped to caller's org and authorized_kb_tiers."""
     try:
         kb_service.resolve_allowed_tiers(current_user.authorized_kb_tiers, access_level)
@@ -262,8 +274,9 @@ async def list_kb_documents(
             return await rag_client.list_rag_documents(
                 current_user=current_user,
                 access_level=access_level,
+                cursor=cursor,
+                page_size=page_size,
                 limit=limit,
-                offset=offset,
             )
         except Exception as exc:
             _raise_rag_http(exc)
@@ -273,10 +286,15 @@ async def list_kb_documents(
         return await kb_service.list_documents(
             db,
             org_id=current_user.org_id,
+            user_id=current_user.user_id,
             authorized_kb_tiers=current_user.authorized_kb_tiers,
             access_level=access_level,
+            query=query,
+            sort_order=sort_order,
+            cursor=cursor,
+            page_size=page_size,
             limit=limit,
-            offset=offset,
+            include_total=include_total,
         )
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc

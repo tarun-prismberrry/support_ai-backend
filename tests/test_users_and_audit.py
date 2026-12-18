@@ -130,7 +130,7 @@ async def test_admin_user_lifecycle_cache_invalidation_and_tenant_isolation(
                 headers=dave_headers,
             )
         ).status_code == 404
-        org_b_list = (await client.get("/users", headers=dave_headers)).json()
+        org_b_list = (await client.get("/users", headers=dave_headers)).json()["items"]
         assert all(u["org_id"] == str(ORG_B_ID) for u in org_b_list)
 
         # 6. Admin cannot deactivate self (400)
@@ -174,7 +174,7 @@ async def test_admin_user_lifecycle_cache_invalidation_and_tenant_isolation(
             headers=alice_headers,
         )
         assert audit_resp.status_code == 200
-        logs = audit_resp.json()
+        logs = audit_resp.json()["items"]
         actions = {entry["action"] for entry in logs}
         assert {"user.create", "user.update"}.issubset(actions)
 
@@ -187,7 +187,7 @@ async def test_admin_user_lifecycle_cache_invalidation_and_tenant_isolation(
                 params={"resource_id": str(created_user_id)},
                 headers=dave_headers,
             )
-        ).json() == []
+        ).json()["items"] == []
     finally:
         if created_user_id is not None:
             async with async_session_factory() as db:
@@ -237,7 +237,7 @@ async def test_roles_and_kb_mutations_emit_audit_logs(
         headers=alice_headers,
     )
     assert role_logs_resp.status_code == 200
-    assert {e["action"] for e in role_logs_resp.json()} == {"role.create", "role.update", "role.delete"}
+    assert {e["action"] for e in role_logs_resp.json()["items"]} == {"role.create", "role.update", "role.delete"}
 
     kb_resp = await client.post(
         "/kb",
@@ -261,7 +261,7 @@ async def test_roles_and_kb_mutations_emit_audit_logs(
         headers=alice_headers,
     )
     assert kb_logs_resp.status_code == 200
-    assert {e["action"] for e in kb_logs_resp.json()} == {"kb.create", "kb.update", "kb.delete"}
+    assert {e["action"] for e in kb_logs_resp.json()["items"]} == {"kb.create", "kb.update", "kb.delete"}
 
     async with async_session_factory() as db:
         await set_db_tenant_context(db, ORG_A_ID)

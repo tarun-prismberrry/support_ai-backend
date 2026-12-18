@@ -13,10 +13,23 @@ from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import record_audit_log
+from app.core.pagination import (
+    CursorValidationError,
+    SortColumnSpec,
+    canonicalize_filters,
+    compute_filter_hash,
+    compute_scope_hash,
+    decode_and_verify_cursor,
+    paginate_keyset_query,
+    resolve_page_size,
+    validate_sort_order,
+)
 from app.models.rag import KnowledgeBaseArticle
+from app.schemas.pagination import PaginatedResponse
 from app.schemas.rag import (
     AccessLevel,
     KnowledgeBaseArticleCreate,
+    KnowledgeBaseArticleResponse,
     KnowledgeBaseArticleUpdate,
     KnowledgeBaseBatchCreate,
     KnowledgeBaseSearchRequest,
@@ -143,21 +156,83 @@ async def _expand_sibling_chunks(
     return ordered_items
 
 
+KB_ARTICLE_SORT_SPECS: dict[str, list[SortColumnSpec]] = {
+    "chunk_index_asc": [
+        SortColumnSpec(KnowledgeBaseArticle.document_id, descending=False, kind="uuid"),
+        SortColumnSpec(KnowledgeBaseArticle.chunk_index, descending=False, kind="int"),
+        SortColumnSpec(KnowledgeBaseArticle.id, descending=False, kind="uuid"),
+    ],
+    "created_at_desc": [
+        SortColumnSpec(KnowledgeBaseArticle.created_at, descending=True, kind="datetime"),
+        SortColumnSpec(KnowledgeBaseArticle.id, descending=True, kind="uuid"),
+    ],
+    "created_at_asc": [
+        SortColumnSpec(KnowledgeBaseArticle.created_at, descending=False, kind="datetime"),
+        SortColumnSpec(KnowledgeBaseArticle.id, descending=False, kind="uuid"),
+    ],
+}
+
+
 async def list_articles(
     db: AsyncSession,
     *,
     org_id: uuid.UUID,
+    user_id: uuid.UUID,
     authorized_kb_tiers: list[str],
     query: Optional[str] = None,
     access_level: Optional[AccessLevel] = None,
     document_id: Optional[uuid.UUID] = None,
-    limit: int = 20,
-    offset: int = 0,
-) -> list[KnowledgeBaseArticle]:
-    """List Knowledge Base article chunks scoped to org_id and authorized_kb_tiers."""
+    sort_order: str = "chunk_index_asc",
+    cursor: Optional[str] = None,
+    page_size: Optional[int] = None,
+    limit: Optional[int] = None,
+    include_total: bool = True,
+) -> PaginatedResponse[KnowledgeBaseArticleResponse]:
+    """List Knowledge Base article chunks with cursor-based keyset pagination."""
+    effective_page_size = resolve_page_size(page_size, limit=limit)
+    validated_sort = validate_sort_order(sort_order, KB_ARTICLE_SORT_SPECS)
+    sort_specs = KB_ARTICLE_SORT_SPECS[validated_sort]
+
     allowed_tiers = resolve_allowed_tiers(authorized_kb_tiers, access_level)
+    applied_filters = canonicalize_filters(
+        {
+            "query": query,
+            "access_level": access_level,
+            "document_id": document_id,
+        }
+    )
+    scope_hash = compute_scope_hash(
+        org_id=org_id,
+        user_id=user_id,
+        scope_tags=authorized_kb_tiers,
+    )
     if not allowed_tiers:
-        return []
+        if cursor:
+            try:
+                decode_and_verify_cursor(
+                    cursor,
+                    expected_resource="kb_articles",
+                    org_id=org_id,
+                    user_id=user_id,
+                    expected_scope_hash=scope_hash,
+                    expected_sort_order=validated_sort,
+                    expected_filter_hash=compute_filter_hash(applied_filters),
+                    specs=sort_specs,
+                )
+            except CursorValidationError as exc:
+                raise exc.to_http_exception() from exc
+        return PaginatedResponse(
+            items=[],
+            total_count=0,
+            page_size=effective_page_size,
+            returned_count=0,
+            has_next=False,
+            has_previous=False,
+            next_cursor=None,
+            previous_cursor=None,
+            applied_filters=applied_filters,
+            sort_order=validated_sort,
+        )
 
     stmt = select(KnowledgeBaseArticle).where(
         KnowledgeBaseArticle.org_id == org_id,
@@ -174,54 +249,141 @@ async def list_articles(
             )
         )
 
-    stmt = (
-        stmt.order_by(
-            KnowledgeBaseArticle.document_id.asc(),
-            KnowledgeBaseArticle.chunk_index.asc(),
-            KnowledgeBaseArticle.created_at.desc(),
-        )
-        .limit(limit)
-        .offset(offset)
+    def _extract_keys(row: KnowledgeBaseArticle) -> list[Any]:
+        if validated_sort == "chunk_index_asc":
+            return [row.document_id, row.chunk_index, row.id]
+        return [row.created_at, row.id]
+
+    return await paginate_keyset_query(
+        db=db,
+        base_stmt=stmt,
+        resource="kb_articles",
+        org_id=org_id,
+        user_id=user_id,
+        scope_hash=scope_hash,
+        sort_order=validated_sort,
+        sort_specs=sort_specs,
+        applied_filters=applied_filters,
+        page_size=effective_page_size,
+        cursor=cursor,
+        include_total=include_total,
+        key_extractor=_extract_keys,
+        item_serializer=lambda row: KnowledgeBaseArticleResponse.model_validate(row),
     )
-    return list((await db.execute(stmt)).scalars().all())
 
 
 async def list_documents(
     db: AsyncSession,
     *,
     org_id: uuid.UUID,
+    user_id: uuid.UUID,
     authorized_kb_tiers: list[str],
     access_level: Optional[AccessLevel] = None,
-    limit: int = 50,
-    offset: int = 0,
-) -> list[RagDocumentStatusResponse]:
-    """Summarize Knowledge Base parent documents stored locally in support_ai_db."""
+    query: Optional[str] = None,
+    sort_order: str = "updated_at_desc",
+    cursor: Optional[str] = None,
+    page_size: Optional[int] = None,
+    limit: Optional[int] = None,
+    include_total: bool = True,
+) -> PaginatedResponse[RagDocumentStatusResponse]:
+    """Summarize and paginate Knowledge Base parent documents stored locally in support_ai_db."""
+    effective_page_size = resolve_page_size(page_size, limit=limit)
     allowed_tiers = resolve_allowed_tiers(authorized_kb_tiers, access_level)
-    if not allowed_tiers:
-        return []
+    applied_filters = canonicalize_filters({"access_level": access_level, "query": query})
 
-    stmt = (
-        select(
-            KnowledgeBaseArticle.document_id,
-            KnowledgeBaseArticle.org_id,
-            func.min(KnowledgeBaseArticle.title).label("title"),
-            func.min(KnowledgeBaseArticle.access_level).label("access_level"),
-            func.count(KnowledgeBaseArticle.id).label("chunk_count"),
-            func.min(KnowledgeBaseArticle.created_at).label("created_at"),
-            func.max(KnowledgeBaseArticle.created_at).label("updated_at"),
-        )
-        .where(
-            KnowledgeBaseArticle.org_id == org_id,
-            KnowledgeBaseArticle.access_level.in_(allowed_tiers),
-        )
-        .group_by(KnowledgeBaseArticle.document_id, KnowledgeBaseArticle.org_id)
-        .order_by(func.max(KnowledgeBaseArticle.created_at).desc())
-        .limit(limit)
-        .offset(offset)
+    base_group = select(
+        KnowledgeBaseArticle.document_id.label("document_id"),
+        KnowledgeBaseArticle.org_id.label("org_id"),
+        func.min(KnowledgeBaseArticle.title).label("title"),
+        func.min(KnowledgeBaseArticle.access_level).label("access_level"),
+        func.count(KnowledgeBaseArticle.id).label("chunk_count"),
+        func.min(KnowledgeBaseArticle.created_at).label("created_at"),
+        func.max(KnowledgeBaseArticle.created_at).label("updated_at"),
+    ).where(
+        KnowledgeBaseArticle.org_id == org_id,
+        KnowledgeBaseArticle.access_level.in_(allowed_tiers or ["__none__"]),
     )
-    rows = (await db.execute(stmt)).all()
-    return [
-        RagDocumentStatusResponse(
+    if query and query.strip():
+        pattern = f"%{query.strip()}%"
+        base_group = base_group.where(KnowledgeBaseArticle.title.ilike(pattern))
+
+    doc_sub = base_group.group_by(
+        KnowledgeBaseArticle.document_id, KnowledgeBaseArticle.org_id
+    ).subquery()
+
+    sort_specs_map: dict[str, list[SortColumnSpec]] = {
+        "updated_at_desc": [
+            SortColumnSpec(doc_sub.c.updated_at, descending=True, kind="datetime"),
+            SortColumnSpec(doc_sub.c.document_id, descending=True, kind="uuid"),
+        ],
+        "updated_at_asc": [
+            SortColumnSpec(doc_sub.c.updated_at, descending=False, kind="datetime"),
+            SortColumnSpec(doc_sub.c.document_id, descending=False, kind="uuid"),
+        ],
+        "title_asc": [
+            SortColumnSpec(doc_sub.c.title, descending=False, kind="str"),
+            SortColumnSpec(doc_sub.c.document_id, descending=False, kind="uuid"),
+        ],
+    }
+    validated_sort = validate_sort_order(sort_order, sort_specs_map)
+    sort_specs = sort_specs_map[validated_sort]
+
+    scope_hash = compute_scope_hash(
+        org_id=org_id,
+        user_id=user_id,
+        scope_tags=authorized_kb_tiers,
+    )
+    if not allowed_tiers:
+        if cursor:
+            try:
+                decode_and_verify_cursor(
+                    cursor,
+                    expected_resource="kb_documents",
+                    org_id=org_id,
+                    user_id=user_id,
+                    expected_scope_hash=scope_hash,
+                    expected_sort_order=validated_sort,
+                    expected_filter_hash=compute_filter_hash(applied_filters),
+                    specs=sort_specs,
+                )
+            except CursorValidationError as exc:
+                raise exc.to_http_exception() from exc
+        return PaginatedResponse(
+            items=[],
+            total_count=0,
+            page_size=effective_page_size,
+            returned_count=0,
+            has_next=False,
+            has_previous=False,
+            next_cursor=None,
+            previous_cursor=None,
+            applied_filters=applied_filters,
+            sort_order=validated_sort,
+        )
+
+    stmt = select(doc_sub)
+
+    def _extract_doc_keys(row: Any) -> list[Any]:
+        if validated_sort == "title_asc":
+            return [row.title, row.document_id]
+        return [row.updated_at, row.document_id]
+
+    return await paginate_keyset_query(
+        db=db,
+        base_stmt=stmt,
+        count_stmt=select(func.count()).select_from(doc_sub),
+        resource="kb_documents",
+        org_id=org_id,
+        user_id=user_id,
+        scope_hash=scope_hash,
+        sort_order=validated_sort,
+        sort_specs=sort_specs,
+        applied_filters=applied_filters,
+        page_size=effective_page_size,
+        cursor=cursor,
+        include_total=include_total,
+        key_extractor=_extract_doc_keys,
+        item_serializer=lambda r: RagDocumentStatusResponse(
             document_id=r.document_id,
             org_id=r.org_id,
             title=r.title,
@@ -230,9 +392,9 @@ async def list_documents(
             chunk_count=int(r.chunk_count),
             created_at=r.created_at,
             updated_at=r.updated_at,
-        )
-        for r in rows
-    ]
+        ),
+        tuple_rows=True,
+    )
 
 
 async def get_document(

@@ -65,7 +65,9 @@ async def test_staff_lists_and_searches_customers(
     """Bob (Support Agent) can search customer records within Org A."""
     response = await client.get("/api/v1/customers?query=Charlie", headers=bob_headers)
     assert response.status_code == 200
-    customers = response.json()
+    payload = response.json()
+    customers = payload["items"]
+    assert payload["total_count"] >= 1
     assert len(customers) >= 1
     charlie_entry = next(c for c in customers if c["id"] == str(CHARLIE_CUSTOMER_ID))
     assert charlie_entry["email"] == "charlie@customer.com"

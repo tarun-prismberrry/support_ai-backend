@@ -112,6 +112,8 @@ class TicketResponse(BaseModel):
     org_id: uuid.UUID
     customer_id: uuid.UUID
     assigned_agent_id: Optional[uuid.UUID] = None
+    customer_name: Optional[str] = None
+    customer_email: Optional[str] = None
     title: str
     description: str
     status: str
@@ -125,3 +127,27 @@ class TicketResponse(BaseModel):
     resolved_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
+
+
+class TicketCountResponse(BaseModel):
+    """Authorized COUNT query response matching applied filters."""
+
+    total_count: Optional[int] = None
+    exact: bool = True
+    applied_filters: dict[str, object] = Field(default_factory=dict)
+
+
+class TicketSummaryResponse(BaseModel):
+    """Authorized aggregate ticket summary across status, priority, category, and channel."""
+
+    total_count: int = 0
+    open_count: int = 0
+    in_progress_count: int = 0
+    resolved_count: int = 0
+    closed_count: int = 0
+    unassigned_count: int = 0
+    by_status: dict[str, int] = Field(default_factory=dict)
+    by_priority: dict[str, int] = Field(default_factory=dict)
+    by_category: dict[str, int] = Field(default_factory=dict)
+    by_channel: dict[str, int] = Field(default_factory=dict)
+    applied_filters: dict[str, object] = Field(default_factory=dict)

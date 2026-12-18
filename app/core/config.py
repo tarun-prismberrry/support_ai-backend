@@ -54,6 +54,14 @@ class Settings(BaseSettings):
     RAG_TIMEOUT_SECONDS: float = 30.0
     RAG_MAX_UPLOAD_BYTES: int = 25 * 1024 * 1024
 
+    # Cursor-Based Keyset Pagination & Export Controls
+    DEFAULT_PAGE_SIZE: int = 10
+    MAX_PAGE_SIZE: int = 50
+    PAGINATION_CURSOR_TTL_SECONDS: int = 3600
+    PAGINATION_COUNT_STATEMENT_TIMEOUT_MS: int = 1500
+    PAGINATION_COUNT_CACHE_TTL_SECONDS: int = 15
+    PAGINATION_EXPORT_MAX_ROWS: int = 5000
+
     # Pydantic v2 Settings Configuration
     model_config = SettingsConfigDict(
         env_file=".env",

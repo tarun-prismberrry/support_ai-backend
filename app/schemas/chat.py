@@ -86,6 +86,7 @@ class ChatHistoryMessage(BaseModel):
     role: PersistedRole
     content: str
     message_order: int
+    metadata: Optional[dict[str, Any]] = None
     created_at: datetime
 
 

@@ -35,8 +35,9 @@ async def test_customer_views_own_invoices(client: AsyncClient, charlie_headers:
     """Customer can view their own billing history."""
     response = await client.get("/invoices", headers=charlie_headers)
     assert response.status_code == 200
-    invoices = response.json()
-    assert len(invoices) > 0
+    payload = response.json()
+    invoices = payload["items"]
+    assert payload["total_count"] >= len(invoices) > 0
     # Every invoice must belong to Charlie
     for inv in invoices:
         assert inv["customer_id"] == "ccccccc2-2222-2222-2222-222222222222"

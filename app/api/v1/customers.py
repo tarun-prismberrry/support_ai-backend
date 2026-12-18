@@ -19,6 +19,14 @@ from app.core.dependencies import (
     get_current_user,
     require_permission,
 )
+from app.core.pagination import (
+    SortColumnSpec,
+    build_user_scope_hash,
+    canonicalize_filters,
+    paginate_keyset_query,
+    resolve_page_size,
+    validate_sort_order,
+)
 from app.models.user import Customer
 from app.schemas.customer import (
     CustomerCreate,
@@ -26,6 +34,7 @@ from app.schemas.customer import (
     CustomerUpdate,
     CustomerUpdateSelf,
 )
+from app.schemas.pagination import PaginatedResponse
 
 router = APIRouter(prefix="/customers", tags=["Customers"])
 
@@ -116,25 +125,47 @@ async def update_my_customer_profile(
 
 # ── Staff CRM Operations ─────────────────────────────────────────────────────
 
+CUSTOMER_SORT_SPECS: dict[str, list[SortColumnSpec]] = {
+    "created_at_desc": [
+        SortColumnSpec(Customer.created_at, descending=True, kind="datetime"),
+        SortColumnSpec(Customer.id, descending=True, kind="uuid"),
+    ],
+    "created_at_asc": [
+        SortColumnSpec(Customer.created_at, descending=False, kind="datetime"),
+        SortColumnSpec(Customer.id, descending=False, kind="uuid"),
+    ],
+    "name_asc": [
+        SortColumnSpec(Customer.full_name, descending=False, kind="str"),
+        SortColumnSpec(Customer.id, descending=False, kind="uuid"),
+    ],
+}
+
+
 @router.get(
     "",
-    response_model=list[CustomerResponse],
+    response_model=PaginatedResponse[CustomerResponse],
     status_code=status.HTTP_200_OK,
 )
 async def list_or_search_customers(
     query: Optional[str] = Query(None, description="Search by name, email, or phone"),
-    limit: int = Query(10, ge=1, le=50),
-    offset: int = Query(0, ge=0),
+    sort_order: str = Query("created_at_desc", description="created_at_desc | created_at_asc | name_asc"),
+    cursor: Optional[str] = Query(None, description="Opaque keyset pagination cursor"),
+    page_size: Optional[int] = Query(None, ge=1),
+    limit: Optional[int] = Query(None, ge=1),
+    include_total: bool = Query(True),
     current_user: UserContext = Depends(require_permission("ticket.read:org")),
     db: AsyncSession = Depends(get_db),
-) -> list[Customer]:
+) -> PaginatedResponse[CustomerResponse]:
     """
-    List or search customer profiles within the caller's organization.
+    List or search customer profiles within the caller's organization using cursor pagination.
     Strictly guarded by 'ticket.read:org' (staff-only).
     """
-    stmt = select(Customer).where(Customer.org_id == current_user.org_id)
+    effective_page_size = resolve_page_size(page_size, limit=limit)
+    validated_sort = validate_sort_order(sort_order, CUSTOMER_SORT_SPECS)
+    sort_specs = CUSTOMER_SORT_SPECS[validated_sort]
 
-    if query:
+    stmt = select(Customer).where(Customer.org_id == current_user.org_id)
+    if query and query.strip():
         pattern = f"%{query.strip()}%"
         stmt = stmt.where(
             or_(
@@ -144,9 +175,25 @@ async def list_or_search_customers(
             )
         )
 
-    stmt = stmt.order_by(Customer.created_at.desc()).limit(limit).offset(offset)
-    result = await db.execute(stmt)
-    return list(result.scalars().all())
+    applied_filters = canonicalize_filters({"query": query})
+    scope_hash = build_user_scope_hash(current_user, relevant_permissions=("ticket.read:org",))
+    sort_attr = "full_name" if validated_sort == "name_asc" else "created_at"
+    return await paginate_keyset_query(
+        db=db,
+        base_stmt=stmt,
+        resource="customers",
+        org_id=current_user.org_id,
+        user_id=current_user.user_id,
+        scope_hash=scope_hash,
+        sort_order=validated_sort,
+        sort_specs=sort_specs,
+        applied_filters=applied_filters,
+        page_size=effective_page_size,
+        cursor=cursor,
+        include_total=include_total,
+        key_extractor=lambda row: [getattr(row, sort_attr), row.id],
+        item_serializer=lambda row: CustomerResponse.model_validate(row),
+    )
 
 
 @router.post(

@@ -22,9 +22,18 @@ from app.core.dependencies import (
     invalidate_user_cache,
     require_permission,
 )
+from app.core.pagination import (
+    SortColumnSpec,
+    build_user_scope_hash,
+    canonicalize_filters,
+    paginate_keyset_query,
+    resolve_page_size,
+    validate_sort_order,
+)
 from app.core.security import hash_password
 from app.models.tenant import Role
 from app.models.user import Customer, User
+from app.schemas.pagination import PaginatedResponse
 from app.schemas.user import (
     AgentAvailabilityUpdate,
     AgentSummaryResponse,
@@ -97,23 +106,45 @@ async def _get_org_user_or_404(
     return user
 
 
-@router.get("", response_model=list[UserResponse], status_code=status.HTTP_200_OK)
+USER_SORT_SPECS: dict[str, list[SortColumnSpec]] = {
+    "created_at_desc": [
+        SortColumnSpec(User.created_at, descending=True, kind="datetime"),
+        SortColumnSpec(User.id, descending=True, kind="uuid"),
+    ],
+    "created_at_asc": [
+        SortColumnSpec(User.created_at, descending=False, kind="datetime"),
+        SortColumnSpec(User.id, descending=False, kind="uuid"),
+    ],
+    "name_asc": [
+        SortColumnSpec(User.full_name, descending=False, kind="str"),
+        SortColumnSpec(User.id, descending=False, kind="uuid"),
+    ],
+}
+
+
+@router.get("", response_model=PaginatedResponse[UserResponse], status_code=status.HTTP_200_OK)
 async def list_users(
     query: Optional[str] = Query(None, description="Case-insensitive filter by email or full_name"),
     is_active: Optional[bool] = Query(None, description="Filter by active status"),
     role_id: Optional[uuid.UUID] = Query(None, description="Filter by assigned role UUID"),
-    limit: int = Query(20, ge=1, le=100),
-    offset: int = Query(0, ge=0),
+    sort_order: str = Query("created_at_desc", description="created_at_desc | created_at_asc | name_asc"),
+    cursor: Optional[str] = Query(None, description="Opaque keyset pagination cursor"),
+    page_size: Optional[int] = Query(None, ge=1),
+    limit: Optional[int] = Query(None, ge=1),
+    include_total: bool = Query(True),
     current_user: UserContext = Depends(require_permission("role.manage")),
     db: AsyncSession = Depends(get_db),
-) -> list[dict[str, Any]]:
-    """List users belonging to the caller's organization."""
+) -> PaginatedResponse[UserResponse]:
+    """List users belonging to the caller's organization with cursor-based keyset pagination."""
+    effective_page_size = resolve_page_size(page_size, limit=limit)
+    validated_sort = validate_sort_order(sort_order, USER_SORT_SPECS)
+    sort_specs = USER_SORT_SPECS[validated_sort]
+
     stmt = (
         select(User)
         .options(selectinload(User.role), selectinload(User.customer))
         .where(User.org_id == current_user.org_id)
     )
-
     if is_active is not None:
         stmt = stmt.where(User.is_active.is_(is_active))
     if role_id is not None:
@@ -122,9 +153,31 @@ async def list_users(
         pattern = f"%{query.strip()}%"
         stmt = stmt.where(or_(User.email.ilike(pattern), User.full_name.ilike(pattern)))
 
-    stmt = stmt.order_by(User.created_at.desc()).limit(limit).offset(offset)
-    users = (await db.execute(stmt)).scalars().all()
-    return [_serialize_user(u) for u in users]
+    applied_filters = canonicalize_filters(
+        {
+            "query": query,
+            "is_active": is_active,
+            "role_id": role_id,
+        }
+    )
+    scope_hash = build_user_scope_hash(current_user, relevant_permissions=("role.manage",))
+    sort_attr = "full_name" if validated_sort == "name_asc" else "created_at"
+    return await paginate_keyset_query(
+        db=db,
+        base_stmt=stmt,
+        resource="users",
+        org_id=current_user.org_id,
+        user_id=current_user.user_id,
+        scope_hash=scope_hash,
+        sort_order=validated_sort,
+        sort_specs=sort_specs,
+        applied_filters=applied_filters,
+        page_size=effective_page_size,
+        cursor=cursor,
+        include_total=include_total,
+        key_extractor=lambda row: [getattr(row, sort_attr), row.id],
+        item_serializer=lambda row: UserResponse.model_validate(_serialize_user(row)),
+    )
 
 
 @router.post("", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
