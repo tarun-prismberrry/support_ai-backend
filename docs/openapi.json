@@ -211,6 +211,25 @@
             "description": "Filter by conversation channel ('customer' or 'copilot')"
           },
           {
+            "name": "ticket_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter by associated ticket UUID",
+              "title": "Ticket Id"
+            },
+            "description": "Filter by associated ticket UUID"
+          },
+          {
             "name": "limit",
             "in": "query",
             "required": false,
@@ -302,6 +321,25 @@
               "title": "Mode"
             },
             "description": "Optional channel scope ('customer' or 'copilot')"
+          },
+          {
+            "name": "ticket_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional associated ticket UUID scope",
+              "title": "Ticket Id"
+            },
+            "description": "Optional associated ticket UUID scope"
           },
           {
             "name": "limit",
@@ -1476,6 +1514,65 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/RefundRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefundResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/invoices/{invoice_id}/reconcile-refund": {
+      "post": {
+        "tags": [
+          "Invoices & Billing"
+        ],
+        "summary": "Reconcile Refund",
+        "description": "Reconcile an uncertain/timed-out refund attempt with the payment provider.",
+        "operationId": "reconcile_refund_api_v1_invoices__invoice_id__reconcile_refund_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "invoice_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Invoice Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReconcileRefundRequest"
               }
             }
           }
@@ -3638,6 +3735,20 @@
             "title": "Amount",
             "description": "Refund amount to approve"
           },
+          "currency": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 10,
+                "minLength": 3
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Currency",
+            "description": "Expected invoice currency (e.g. 'USD'); validated against invoice currency"
+          },
           "requested_by": {
             "anyOf": [
               {
@@ -4045,6 +4156,18 @@
               "copilot"
             ],
             "title": "Mode"
+          },
+          "ticket_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ticket Id"
           },
           "title": {
             "type": "string",
@@ -4563,6 +4686,20 @@
             ],
             "title": "Amount",
             "description": "Refund amount to issue"
+          },
+          "currency": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 10,
+                "minLength": 3
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Currency",
+            "description": "Expected invoice currency (e.g. 'USD'); validated against invoice currency"
           },
           "reason": {
             "type": "string",
@@ -5590,6 +5727,34 @@
         "title": "RagJobStatusResponse",
         "description": "Polling response for an asynchronous RAG PDF ingestion job."
       },
+      "ReconcileRefundRequest": {
+        "properties": {
+          "idempotency_key": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 8,
+            "title": "Idempotency Key"
+          },
+          "provider_reference": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Reference"
+          }
+        },
+        "type": "object",
+        "required": [
+          "idempotency_key"
+        ],
+        "title": "ReconcileRefundRequest",
+        "description": "Payload to reconcile an uncertain or timed-out refund attempt with the payment provider."
+      },
       "RefundRequest": {
         "properties": {
           "amount": {
@@ -5604,6 +5769,20 @@
             ],
             "title": "Amount",
             "description": "Refund amount to issue"
+          },
+          "currency": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 10,
+                "minLength": 3
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Currency",
+            "description": "Expected invoice currency (e.g. 'USD'); validated against invoice currency"
           },
           "reason": {
             "type": "string",

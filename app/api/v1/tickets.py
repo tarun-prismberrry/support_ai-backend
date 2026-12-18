@@ -284,6 +284,11 @@ async def get_ticket_details(
     """
     stmt = select(Ticket).where(Ticket.id == ticket_id, Ticket.org_id == current_user.org_id)
     if not current_user.has_permission("ticket.read:org"):
+        if current_user.customer_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Ticket not found",
+            )
         stmt = stmt.where(Ticket.customer_id == current_user.customer_id)
 
     result = await db.execute(stmt)

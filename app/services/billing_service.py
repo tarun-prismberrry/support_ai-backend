@@ -16,7 +16,7 @@ import struct
 import time
 import uuid
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Optional
 
 import httpx
@@ -34,19 +34,37 @@ from app.models.user import Customer
 from app.schemas.billing import (
     ApproveRefundRequest,
     ApproveRefundResponse,
+    PaymentCallbackRequest,
+    ReconcileRefundRequest,
     RefundRequest,
     RefundResponse,
     RejectRefundRequest,
     RejectRefundResponse,
 )
+from app.services.payment_provider import (
+    PaymentDeclinedError,
+    PaymentOutcome,
+    PaymentTimeoutError,
+    get_payment_provider,
+)
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
 HITL_APPROVAL_THRESHOLD = Decimal("100.00")
+HITL_APPROVAL_THRESHOLD_CENTS = 10_000
 HITL_APPROVAL_TTL_SECONDS = 900
 IDEMPOTENCY_CACHE_TTL_SECONDS = 86400
 HITL_DECISIONS_STREAM = "stream:hitl_decisions"
 HITL_DECISION_LOCK_PREFIX = "hitl:decision:"
+
+
+def _to_minor_units(amount: Decimal) -> int:
+    """Convert a positive/non-negative monetary Decimal to exact integer minor units (cents)."""
+    try:
+        quantized = Decimal(amount).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        return int((quantized * 100).to_integral_exact())
+    except (InvalidOperation, ValueError) as exc:
+        raise BillingBadRequestError("Invalid monetary amount precision") from exc
 
 
 class BillingNotFoundError(LookupError):
@@ -56,6 +74,10 @@ class BillingNotFoundError(LookupError):
 class BillingForbiddenError(PermissionError):
     """Raised when HITL approval token verification or separation of duties fails."""
 
+    def __init__(self, message: str, code: str = "FORBIDDEN") -> None:
+        super().__init__(message)
+        self.code = code
+
 
 class BillingConflictError(RuntimeError):
     """Raised on conflicting idempotency reuse or duplicate HITL decision."""
@@ -63,6 +85,14 @@ class BillingConflictError(RuntimeError):
 
 class BillingUnavailableError(RuntimeError):
     """Raised when required Redis coordination fails closed."""
+
+
+class BillingUnknownStateError(RuntimeError):
+    """Raised when payment provider timed out after receiving request and needs reconciliation."""
+
+    def __init__(self, message: str, code: str = "UNKNOWN_EXECUTION_STATE") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class BillingBadRequestError(ValueError):
@@ -97,16 +127,30 @@ async def _resolve_customer_id_for_user(
     return (await db.execute(stmt)).scalar_one_or_none()
 
 
+def _get_invoice_currency(invoice: Any) -> str:
+    """Resolve normalized uppercase invoice currency, defaulting to USD for sparse unit stubs."""
+    raw = getattr(invoice, "currency", None)
+    return str(raw).strip().upper() if raw else "USD"
+
+
 def _sign_hitl_payload(
     *,
+    operation: str = "refund.approve",
     invoice_id: uuid.UUID,
     amount: Decimal,
+    currency: str,
     org_id: uuid.UUID,
     approver_id: uuid.UUID,
     expires_at: int,
+    nonce: str,
 ) -> str:
-    """Compute HMAC-SHA256 signature binding invoice, amount, org, approver, and expiry."""
-    sign_payload = f"{invoice_id}:{amount}:{org_id}:{approver_id}:{expires_at}"
+    """Compute HMAC-SHA256 binding operation, invoice, amount, currency, org, approver, expiry, and nonce."""
+    normalized_amount = Decimal(amount).quantize(Decimal("0.01"))
+    normalized_currency = currency.strip().upper()
+    sign_payload = (
+        f"{operation}:{invoice_id}:{normalized_amount:.2f}:{normalized_currency}:"
+        f"{org_id}:{approver_id}:{expires_at}:{nonce}"
+    )
     return hmac.new(
         settings.JWT_SECRET_KEY.encode("utf-8"),
         sign_payload.encode("utf-8"),
@@ -119,10 +163,12 @@ def _compute_refund_request_hash(
     org_id: uuid.UUID,
     invoice_id: uuid.UUID,
     amount: Decimal,
+    currency: str,
     actor_id: uuid.UUID,
 ) -> str:
     """Compute canonical SHA-256 fingerprint binding an idempotency_key to exact refund parameters."""
-    canonical = f"{org_id}:{invoice_id}:{amount:.2f}:{actor_id}"
+    normalized_amount = Decimal(amount).quantize(Decimal("0.01"))
+    canonical = f"{org_id}:{invoice_id}:{normalized_amount:.2f}:{currency.strip().upper()}:{actor_id}"
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -138,16 +184,19 @@ async def _verify_and_check_approval_token(
     approval_token: str,
     invoice_id: uuid.UUID,
     amount: Decimal,
+    currency: str,
     org_id: uuid.UUID,
     actor_id: uuid.UUID,
     actor_is_super_admin: bool,
-) -> str:
-    """Validate HITL approval token format, expiry, HMAC, separation of duties, and single-use."""
+) -> tuple[str, str]:
+    """Validate HITL approval token format, expiry, HMAC, currency, separation of duties, and atomic single-use."""
     parts = approval_token.split(".")
-    if len(parts) != 3:
+    if len(parts) != 4:
         raise BillingForbiddenError("Invalid approval token format")
 
-    token_expires_at_str, approver_id_str, signature = parts
+    token_expires_at_str, approver_id_str, nonce, signature = parts
+    if not nonce or len(nonce) < 8:
+        raise BillingForbiddenError("Malformed nonce in approval token")
     try:
         token_expires_at = int(token_expires_at_str)
         approver_uuid = uuid.UUID(approver_id_str)
@@ -155,14 +204,17 @@ async def _verify_and_check_approval_token(
         raise BillingForbiddenError("Malformed parameters in approval token") from exc
 
     if int(time.time()) > token_expires_at:
-        raise BillingForbiddenError("Approval token has expired")
+        raise BillingForbiddenError("Approval token has expired", code="APPROVAL_EXPIRED")
 
     expected_sig = _sign_hitl_payload(
+        operation="refund.approve",
         invoice_id=invoice_id,
         amount=amount,
+        currency=currency,
         org_id=org_id,
         approver_id=approver_uuid,
         expires_at=token_expires_at,
+        nonce=nonce,
     )
     if not hmac.compare_digest(signature, expected_sig):
         raise BillingForbiddenError("Invalid or tampered approval token signature")
@@ -172,15 +224,22 @@ async def _verify_and_check_approval_token(
             "Separation of duties: refund executor cannot self-approve a high-risk refund"
         )
 
+    # Acquire transaction-scoped advisory lock on the single-use nonce before checking consumption.
+    nk1, nk2 = _advisory_lock_keys("hitl_nonce", f"{org_id}:{nonce}")
+    await db.execute(text("SELECT pg_advisory_xact_lock(:k1, :k2)"), {"k1": nk1, "k2": nk2})
+
     consumed_stmt = select(AuditLog.id).where(
         AuditLog.org_id == org_id,
-        AuditLog.action == "refund.issue",
-        AuditLog.details["approval_signature"].astext == signature,
+        AuditLog.action.in_(("refund.issue", "refund.unknown_state")),
+        or_(
+            AuditLog.details["approval_nonce"].astext == nonce,
+            AuditLog.details["approval_signature"].astext == signature,
+        ),
     )
     if (await db.execute(consumed_stmt)).scalar_one_or_none():
         raise BillingForbiddenError("Approval token has already been consumed")
 
-    return signature
+    return signature, nonce
 
 
 def _validate_idempotent_fingerprint(
@@ -598,8 +657,18 @@ async def approve_refund(
     if not invoice:
         raise BillingNotFoundError("Invoice not found")
 
-    remaining_balance = invoice.amount - invoice.refunded_amount
-    if payload.amount > remaining_balance:
+    invoice_currency = _get_invoice_currency(invoice)
+    if payload.currency and payload.currency.strip().upper() != invoice_currency:
+        raise BillingBadRequestError(
+            f"Currency mismatch: invoice is denominated in {invoice_currency}, not {payload.currency.upper()}"
+        )
+
+    remaining_cents = _to_minor_units(invoice.amount) - _to_minor_units(invoice.refunded_amount)
+    requested_cents = _to_minor_units(payload.amount)
+    if requested_cents <= 0:
+        raise BillingBadRequestError("Approval amount must be strictly greater than zero")
+    if requested_cents > remaining_cents:
+        remaining_balance = invoice.amount - invoice.refunded_amount
         raise BillingBadRequestError(
             f"Approval amount {payload.amount} exceeds remaining balance {remaining_balance}"
         )
@@ -634,18 +703,25 @@ async def approve_refund(
         )
 
     expires_at = int(time.time()) + HITL_APPROVAL_TTL_SECONDS
+    nonce = uuid.uuid4().hex
     signature = _sign_hitl_payload(
+        operation="refund.approve",
         invoice_id=invoice.id,
         amount=payload.amount,
+        currency=invoice_currency,
         org_id=org_id,
         approver_id=approver_id,
         expires_at=expires_at,
+        nonce=nonce,
     )
-    approval_token = f"{expires_at}.{approver_id}.{signature}"
+    approval_token = f"{expires_at}.{approver_id}.{nonce}.{signature}"
 
     audit_details: dict[str, Any] = {
-        "amount": str(payload.amount),
+        "operation": "refund.approve",
+        "amount": f"{Decimal(payload.amount).quantize(Decimal('0.01'))}",
+        "currency": invoice_currency,
         "expires_at": expires_at,
+        "approval_nonce": nonce,
         "approval_signature": signature,
     }
     if payload.requested_by:
@@ -847,25 +923,9 @@ async def issue_refund(
     """
     Execute a refund serialized by (org_id, idempotency_key) advisory lock and
     Invoice row lock (SELECT ... FOR UPDATE), verifying canonical request_hash,
-    balance limits, HITL HMAC approval (> $100), and audit log uniqueness.
+    minor-unit balance limits, HITL HMAC approval (> $100), payment provider state,
+    and audit log uniqueness.
     """
-    request_hash = _compute_refund_request_hash(
-        org_id=org_id,
-        invoice_id=invoice_id,
-        amount=payload.amount,
-        actor_id=actor_id,
-    )
-
-    cached_replay = await _find_redis_idempotent_refund(
-        org_id=org_id,
-        invoice_id=invoice_id,
-        idempotency_key=payload.idempotency_key,
-        requested_amount=payload.amount,
-        request_hash=request_hash,
-    )
-    if cached_replay is not None:
-        return cached_replay
-
     # Serialize concurrent requests sharing (org_id, idempotency_key) BEFORE DB check
     k1, k2 = _advisory_lock_keys("refund", f"{org_id}:{payload.idempotency_key}")
     await db.execute(text("SELECT pg_advisory_xact_lock(:k1, :k2)"), {"k1": k1, "k2": k2})
@@ -879,45 +939,178 @@ async def issue_refund(
     if not invoice:
         raise BillingNotFoundError("Invoice not found")
 
+    invoice_currency = _get_invoice_currency(invoice)
+    if payload.currency and payload.currency.strip().upper() != invoice_currency:
+        raise BillingBadRequestError(
+            f"Currency mismatch: invoice is in {invoice_currency}, not {payload.currency.upper()}"
+        )
+
+    normalized_amount = Decimal(payload.amount).quantize(Decimal("0.01"))
+    request_hash = _compute_refund_request_hash(
+        org_id=org_id,
+        invoice_id=invoice_id,
+        amount=normalized_amount,
+        currency=invoice_currency,
+        actor_id=actor_id,
+    )
+
+    cached_replay = await _find_redis_idempotent_refund(
+        org_id=org_id,
+        invoice_id=invoice_id,
+        idempotency_key=payload.idempotency_key,
+        requested_amount=normalized_amount,
+        request_hash=request_hash,
+    )
+    if cached_replay is not None:
+        return cached_replay
+
+    unknown_stmt = select(AuditLog).where(
+        AuditLog.org_id == org_id,
+        AuditLog.action == "refund.unknown_state",
+        AuditLog.details["idempotency_key"].astext == payload.idempotency_key,
+    )
+    existing_unknown = (await db.execute(unknown_stmt)).scalar_one_or_none()
+    if existing_unknown is not None:
+        settled_replay = await _find_db_idempotent_refund(
+            db,
+            org_id=org_id,
+            invoice_id=invoice_id,
+            idempotency_key=payload.idempotency_key,
+            requested_amount=normalized_amount,
+            request_hash=request_hash,
+        )
+        if settled_replay is not None:
+            return settled_replay
+        raise BillingUnknownStateError(
+            "Previous refund execution state is unknown; reconcile payment provider outcome before retrying."
+        )
+
     db_replay = await _find_db_idempotent_refund(
         db,
         org_id=org_id,
         invoice_id=invoice_id,
         idempotency_key=payload.idempotency_key,
-        requested_amount=payload.amount,
+        requested_amount=normalized_amount,
         request_hash=request_hash,
     )
     if db_replay is not None:
         return db_replay
 
-    remaining_balance = invoice.amount - invoice.refunded_amount
-    if payload.amount <= Decimal("0.00"):
+    amount_cents = _to_minor_units(normalized_amount)
+    remaining_cents = _to_minor_units(invoice.amount) - _to_minor_units(invoice.refunded_amount)
+    remaining_balance = Decimal(remaining_cents) / Decimal("100.00")
+    if amount_cents <= 0:
         raise BillingBadRequestError("Refund amount must be strictly greater than zero")
-    if payload.amount > remaining_balance:
+    if amount_cents > remaining_cents:
         raise BillingBadRequestError(
-            f"Refund amount {payload.amount} exceeds remaining unrefunded balance {remaining_balance}"
+            f"Refund amount {normalized_amount} exceeds remaining unrefunded balance {remaining_balance:.2f}"
         )
 
     approval_signature: Optional[str] = None
-    if payload.amount > HITL_APPROVAL_THRESHOLD:
+    approval_nonce: Optional[str] = None
+    if amount_cents > HITL_APPROVAL_THRESHOLD_CENTS:
         if not payload.approval_token:
             raise BillingBadRequestError(
-                f"Refund amount ${payload.amount} exceeds threshold $100.00 and requires an admin approval token",
+                f"Refund amount ${normalized_amount} exceeds threshold $100.00 and requires an admin approval token",
                 code="REQUIRES_APPROVAL",
             )
-        approval_signature = await _verify_and_check_approval_token(
+        approval_signature, approval_nonce = await _verify_and_check_approval_token(
             db,
             approval_token=payload.approval_token,
             invoice_id=invoice.id,
-            amount=payload.amount,
+            amount=normalized_amount,
+            currency=invoice_currency,
             org_id=org_id,
             actor_id=actor_id,
             actor_is_super_admin=actor_is_super_admin,
         )
 
-    invoice.refunded_amount += payload.amount
-    new_remaining = invoice.amount - invoice.refunded_amount
-    invoice.status = "refunded" if invoice.refunded_amount >= invoice.amount else "partially_refunded"
+    provider = get_payment_provider()
+    try:
+        receipt = await provider.execute_refund(
+            org_id=org_id,
+            invoice_id=invoice.id,
+            amount=normalized_amount,
+            currency=invoice_currency,
+            idempotency_key=payload.idempotency_key,
+            reason=payload.reason,
+        )
+    except PaymentTimeoutError as exc:
+        record_audit_log(
+            db,
+            org_id=org_id,
+            actor_id=actor_id,
+            action="refund.unknown_state",
+            resource_type="invoices",
+            resource_id=invoice.id,
+            details={
+                "amount": str(normalized_amount),
+                "currency": invoice_currency,
+                "reason": payload.reason,
+                "idempotency_key": payload.idempotency_key,
+                "request_hash": request_hash,
+                "approval_signature": approval_signature,
+                "approval_nonce": approval_nonce,
+                "provider_reference": exc.provider_reference,
+                "state": "UNKNOWN_EXECUTION_STATE",
+            },
+        )
+        await db.commit()
+        raise BillingUnknownStateError(
+            "Payment provider timed out after accepting refund; execution state is unknown and must be reconciled."
+        ) from exc
+    except PaymentDeclinedError as exc:
+        record_audit_log(
+            db,
+            org_id=org_id,
+            actor_id=actor_id,
+            action="refund.failed",
+            resource_type="invoices",
+            resource_id=invoice.id,
+            details={
+                "amount": str(normalized_amount),
+                "currency": invoice_currency,
+                "reason": payload.reason,
+                "idempotency_key": payload.idempotency_key,
+                "provider_reference": exc.provider_reference,
+            },
+        )
+        await db.commit()
+        raise BillingBadRequestError(f"Payment provider declined refund: {exc}") from exc
+
+    if receipt.outcome == PaymentOutcome.TIMEOUT_UNKNOWN:
+        record_audit_log(
+            db,
+            org_id=org_id,
+            actor_id=actor_id,
+            action="refund.unknown_state",
+            resource_type="invoices",
+            resource_id=invoice.id,
+            details={
+                "amount": str(normalized_amount),
+                "currency": invoice_currency,
+                "reason": payload.reason,
+                "idempotency_key": payload.idempotency_key,
+                "request_hash": request_hash,
+                "approval_signature": approval_signature,
+                "approval_nonce": approval_nonce,
+                "provider_reference": receipt.provider_reference,
+                "state": "UNKNOWN_EXECUTION_STATE",
+            },
+        )
+        await db.commit()
+        raise BillingUnknownStateError(
+            "Payment provider returned uncertain refund state; reconcile before retrying."
+        )
+
+    if receipt.outcome != PaymentOutcome.SUCCEEDED:
+        raise BillingBadRequestError("Payment provider did not confirm refund success")
+
+    new_refunded_cents = _to_minor_units(invoice.refunded_amount) + amount_cents
+    invoice_cents = _to_minor_units(invoice.amount)
+    invoice.refunded_amount = Decimal(new_refunded_cents) / Decimal("100.00")
+    new_remaining = Decimal(max(0, invoice_cents - new_refunded_cents)) / Decimal("100.00")
+    invoice.status = "refunded" if new_refunded_cents >= invoice_cents else "partially_refunded"
 
     audit_entry = record_audit_log(
         db,
@@ -927,11 +1120,14 @@ async def issue_refund(
         resource_type="invoices",
         resource_id=invoice.id,
         details={
-            "amount": str(payload.amount),
+            "amount": str(normalized_amount),
+            "currency": invoice_currency,
             "reason": payload.reason,
             "idempotency_key": payload.idempotency_key,
             "request_hash": request_hash,
             "approval_signature": approval_signature,
+            "approval_nonce": approval_nonce,
+            "provider_reference": receipt.provider_reference,
             "new_refunded_amount": str(invoice.refunded_amount),
             "new_status": invoice.status,
             "remaining_balance": str(new_remaining),
@@ -979,11 +1175,258 @@ async def issue_refund(
 
     return RefundResponse(
         invoice_id=invoice.id,
-        amount=payload.amount,
+        amount=normalized_amount,
         status=invoice.status,
         refunded_amount=invoice.refunded_amount,
         remaining_balance=new_remaining,
         idempotency_key=payload.idempotency_key,
         audit_log_id=audit_entry.id,
         message="Refund executed successfully",
+    )
+
+
+async def reconcile_refund(
+    db: AsyncSession,
+    *,
+    org_id: uuid.UUID,
+    actor_id: uuid.UUID,
+    invoice_id: uuid.UUID,
+    payload: ReconcileRefundRequest,
+) -> RefundResponse:
+    """Reconcile a previously uncertain (UNKNOWN_EXECUTION_STATE) refund with the payment provider."""
+    k1, k2 = _advisory_lock_keys("refund", f"{org_id}:{payload.idempotency_key}")
+    await db.execute(text("SELECT pg_advisory_xact_lock(:k1, :k2)"), {"k1": k1, "k2": k2})
+
+    invoice = (
+        await db.execute(
+            select(Invoice).where(Invoice.id == invoice_id, Invoice.org_id == org_id).with_for_update()
+        )
+    ).scalar_one_or_none()
+    if not invoice:
+        raise BillingNotFoundError("Invoice not found")
+
+    existing_issue = (
+        await db.execute(
+            select(AuditLog).where(
+                AuditLog.org_id == org_id,
+                AuditLog.action == "refund.issue",
+                AuditLog.details["idempotency_key"].astext == payload.idempotency_key,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing_issue is not None:
+        details = existing_issue.details or {}
+        settled_amount = Decimal(str(details.get("amount", "0.00"))).quantize(Decimal("0.01"))
+        remaining = max(Decimal("0.00"), invoice.amount - invoice.refunded_amount)
+        return RefundResponse(
+            invoice_id=invoice.id,
+            amount=settled_amount,
+            status=invoice.status,
+            refunded_amount=invoice.refunded_amount,
+            remaining_balance=remaining,
+            idempotency_key=payload.idempotency_key,
+            audit_log_id=existing_issue.id,
+            message="Idempotent replay: refund already settled during reconciliation",
+        )
+
+    unknown_entry = (
+        await db.execute(
+            select(AuditLog).where(
+                AuditLog.org_id == org_id,
+                AuditLog.action == "refund.unknown_state",
+                AuditLog.resource_id == invoice.id,
+                AuditLog.details["idempotency_key"].astext == payload.idempotency_key,
+            )
+        )
+    ).scalar_one_or_none()
+    if unknown_entry is None:
+        raise BillingNotFoundError("No pending unknown-state refund found for idempotency_key")
+
+    unknown_details = unknown_entry.details or {}
+    receipt = await get_payment_provider().get_refund_status(
+        org_id=org_id,
+        invoice_id=invoice.id,
+        idempotency_key=payload.idempotency_key,
+        provider_reference=payload.provider_reference or unknown_details.get("provider_reference"),
+    )
+    if receipt.outcome == PaymentOutcome.TIMEOUT_UNKNOWN:
+        raise BillingUnknownStateError("Payment provider still reports uncertain state")
+    if receipt.outcome == PaymentOutcome.FAILED:
+        audit_entry = record_audit_log(
+            db,
+            org_id=org_id,
+            actor_id=actor_id,
+            action="refund.reconcile_failed",
+            resource_type="invoices",
+            resource_id=invoice.id,
+            details={
+                "idempotency_key": payload.idempotency_key,
+                "provider_reference": receipt.provider_reference,
+                "amount": str(unknown_details.get("amount", "0.00")),
+            },
+        )
+        await db.commit()
+        raise BillingBadRequestError(
+            f"Reconciliation confirmed payment provider failed/cancelled refund (audit_id={audit_entry.id})"
+        )
+
+    settled_amount = Decimal(str(unknown_details.get("amount", str(receipt.amount)))).quantize(Decimal("0.01"))
+    amount_cents = _to_minor_units(settled_amount)
+    remaining_cents = _to_minor_units(invoice.amount) - _to_minor_units(invoice.refunded_amount)
+    if amount_cents > remaining_cents:
+        raise BillingConflictError("Reconciled refund amount exceeds remaining invoice balance")
+
+    new_refunded_cents = _to_minor_units(invoice.refunded_amount) + amount_cents
+    invoice_cents = _to_minor_units(invoice.amount)
+    invoice.refunded_amount = Decimal(new_refunded_cents) / Decimal("100.00")
+    new_remaining = Decimal(max(0, invoice_cents - new_refunded_cents)) / Decimal("100.00")
+    invoice.status = "refunded" if new_refunded_cents >= invoice_cents else "partially_refunded"
+
+    audit_entry = record_audit_log(
+        db,
+        org_id=org_id,
+        actor_id=actor_id,
+        action="refund.issue",
+        resource_type="invoices",
+        resource_id=invoice.id,
+        details={
+            "amount": str(settled_amount),
+            "currency": invoice.currency.upper(),
+            "reason": unknown_details.get("reason", "Reconciled after provider timeout"),
+            "idempotency_key": payload.idempotency_key,
+            "request_hash": unknown_details.get("request_hash"),
+            "approval_signature": unknown_details.get("approval_signature"),
+            "approval_nonce": unknown_details.get("approval_nonce"),
+            "provider_reference": receipt.provider_reference,
+            "reconciled": True,
+            "new_refunded_amount": str(invoice.refunded_amount),
+            "new_status": invoice.status,
+            "remaining_balance": str(new_remaining),
+        },
+    )
+    await db.commit()
+    await db.refresh(invoice)
+    return RefundResponse(
+        invoice_id=invoice.id,
+        amount=settled_amount,
+        status=invoice.status,
+        refunded_amount=invoice.refunded_amount,
+        remaining_balance=new_remaining,
+        idempotency_key=payload.idempotency_key,
+        audit_log_id=audit_entry.id,
+        message="Refund reconciled and applied successfully",
+    )
+
+
+async def handle_payment_callback(
+    db: AsyncSession,
+    *,
+    org_id: uuid.UUID,
+    actor_id: uuid.UUID,
+    invoice_id: uuid.UUID,
+    payload: PaymentCallbackRequest,
+) -> RefundResponse:
+    """Idempotently process an external payment-gateway webhook/callback without double-refunding."""
+    k1, k2 = _advisory_lock_keys("refund", f"{org_id}:{payload.idempotency_key}")
+    await db.execute(text("SELECT pg_advisory_xact_lock(:k1, :k2)"), {"k1": k1, "k2": k2})
+
+    invoice = (
+        await db.execute(
+            select(Invoice).where(Invoice.id == invoice_id, Invoice.org_id == org_id).with_for_update()
+        )
+    ).scalar_one_or_none()
+    if not invoice:
+        raise BillingNotFoundError("Invoice not found")
+
+    if payload.currency.strip().upper() != invoice.currency.upper():
+        raise BillingBadRequestError(
+            f"Callback currency mismatch: invoice is {invoice.currency}, got {payload.currency}"
+        )
+
+    existing_issue = (
+        await db.execute(
+            select(AuditLog).where(
+                AuditLog.org_id == org_id,
+                AuditLog.action == "refund.issue",
+                or_(
+                    AuditLog.details["idempotency_key"].astext == payload.idempotency_key,
+                    AuditLog.details["provider_reference"].astext == payload.provider_reference,
+                ),
+            )
+        )
+    ).scalar_one_or_none()
+    if existing_issue is not None:
+        details = existing_issue.details or {}
+        settled_amount = Decimal(str(details.get("amount", str(payload.amount)))).quantize(Decimal("0.01"))
+        remaining = max(Decimal("0.00"), invoice.amount - invoice.refunded_amount)
+        return RefundResponse(
+            invoice_id=invoice.id,
+            amount=settled_amount,
+            status=invoice.status,
+            refunded_amount=invoice.refunded_amount,
+            remaining_balance=remaining,
+            idempotency_key=payload.idempotency_key,
+            audit_log_id=existing_issue.id,
+            message="Duplicate payment callback ignored idempotently",
+        )
+
+    if payload.status == "failed":
+        audit_entry = record_audit_log(
+            db,
+            org_id=org_id,
+            actor_id=actor_id,
+            action="refund.failed",
+            resource_type="invoices",
+            resource_id=invoice.id,
+            details={
+                "idempotency_key": payload.idempotency_key,
+                "provider_reference": payload.provider_reference,
+                "amount": str(Decimal(payload.amount).quantize(Decimal("0.01"))),
+            },
+        )
+        await db.commit()
+        raise BillingBadRequestError(f"Callback recorded failed payment (audit_id={audit_entry.id})")
+
+    normalized_amount = Decimal(payload.amount).quantize(Decimal("0.01"))
+    amount_cents = _to_minor_units(normalized_amount)
+    remaining_cents = _to_minor_units(invoice.amount) - _to_minor_units(invoice.refunded_amount)
+    if amount_cents > remaining_cents:
+        raise BillingConflictError("Callback refund amount exceeds remaining invoice balance")
+
+    new_refunded_cents = _to_minor_units(invoice.refunded_amount) + amount_cents
+    invoice_cents = _to_minor_units(invoice.amount)
+    invoice.refunded_amount = Decimal(new_refunded_cents) / Decimal("100.00")
+    new_remaining = Decimal(max(0, invoice_cents - new_refunded_cents)) / Decimal("100.00")
+    invoice.status = "refunded" if new_refunded_cents >= invoice_cents else "partially_refunded"
+
+    audit_entry = record_audit_log(
+        db,
+        org_id=org_id,
+        actor_id=actor_id,
+        action="refund.issue",
+        resource_type="invoices",
+        resource_id=invoice.id,
+        details={
+            "amount": str(normalized_amount),
+            "currency": invoice.currency.upper(),
+            "reason": "Settled via payment gateway callback",
+            "idempotency_key": payload.idempotency_key,
+            "provider_reference": payload.provider_reference,
+            "callback": True,
+            "new_refunded_amount": str(invoice.refunded_amount),
+            "new_status": invoice.status,
+            "remaining_balance": str(new_remaining),
+        },
+    )
+    await db.commit()
+    await db.refresh(invoice)
+    return RefundResponse(
+        invoice_id=invoice.id,
+        amount=normalized_amount,
+        status=invoice.status,
+        refunded_amount=invoice.refunded_amount,
+        remaining_balance=new_remaining,
+        idempotency_key=payload.idempotency_key,
+        audit_log_id=audit_entry.id,
+        message="Refund settled via payment callback",
     )

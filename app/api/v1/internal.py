@@ -26,6 +26,7 @@ from app.services.billing_service import (
     BillingConflictError,
     BillingForbiddenError,
     BillingNotFoundError,
+    BillingUnknownStateError,
 )
 
 settings = get_settings()
@@ -185,9 +186,17 @@ async def internal_issue_refund(
     except BillingNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except BillingForbiddenError as exc:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": exc.code, "message": str(exc)} if exc.code != "FORBIDDEN" else str(exc),
+        ) from exc
     except BillingConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except BillingUnknownStateError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail={"code": exc.code, "message": str(exc)},
+        ) from exc
     except BillingBadRequestError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

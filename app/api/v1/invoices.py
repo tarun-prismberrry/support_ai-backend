@@ -23,6 +23,7 @@ from app.schemas.billing import (
     ApproveRefundRequest,
     ApproveRefundResponse,
     InvoiceResponse,
+    ReconcileRefundRequest,
     RefundRequest,
     RefundResponse,
     RejectRefundRequest,
@@ -35,6 +36,7 @@ from app.services.billing_service import (
     BillingForbiddenError,
     BillingNotFoundError,
     BillingUnavailableError,
+    BillingUnknownStateError,
 )
 
 router = APIRouter(prefix="/invoices", tags=["Invoices & Billing"])
@@ -165,9 +167,53 @@ async def issue_refund(
     except BillingNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except BillingForbiddenError as exc:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": exc.code, "message": str(exc)} if exc.code != "FORBIDDEN" else str(exc),
+        ) from exc
     except BillingConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except BillingUnknownStateError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail={"code": exc.code, "message": str(exc)},
+        ) from exc
+    except BillingBadRequestError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": exc.code, "message": str(exc)},
+        ) from exc
+
+
+@router.post(
+    "/{invoice_id}/reconcile-refund",
+    response_model=RefundResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def reconcile_refund(
+    invoice_id: uuid.UUID,
+    payload: ReconcileRefundRequest,
+    current_user: UserContext = Depends(require_permission_live("refund.approve")),
+    db: AsyncSession = Depends(get_db),
+) -> RefundResponse:
+    """Reconcile an uncertain/timed-out refund attempt with the payment provider."""
+    try:
+        return await billing_service.reconcile_refund(
+            db,
+            org_id=current_user.org_id,
+            actor_id=current_user.user_id,
+            invoice_id=invoice_id,
+            payload=payload,
+        )
+    except BillingNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except BillingConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except BillingUnknownStateError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail={"code": exc.code, "message": str(exc)},
+        ) from exc
     except BillingBadRequestError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

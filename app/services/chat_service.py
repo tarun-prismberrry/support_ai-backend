@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_settings
 from app.core.dependencies import UserContext
 from app.core.redis import get_redis_client
-from app.core.security import sign_internal_headers
+from app.core.security import redact_sensitive_text, sign_internal_headers
 from app.models.ticket import Ticket
 from app.schemas.chat import (
     ChatAcceptedResponse,
@@ -190,13 +190,14 @@ async def enqueue_chat_job(
 
     job_id = uuid.uuid4()
     thread_id = payload.thread_id or uuid.uuid4()
+    sanitized_message = redact_sensitive_text(payload.message)
 
     job_payload = {
         "job_id": str(job_id),
         "thread_id": str(thread_id),
         "ticket_id": str(payload.ticket_id) if payload.ticket_id else None,
         "mode": payload.mode,
-        "message": payload.message,
+        "message": sanitized_message,
         "context": {
             "user_id": str(current_user.user_id),
             "org_id": str(current_user.org_id),

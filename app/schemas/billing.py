@@ -35,6 +35,12 @@ class ApproveRefundRequest(BaseModel):
     """Payload to request an admin HITL refund pre-approval token and optional Orchestrator resume."""
 
     amount: Decimal = Field(..., gt=Decimal("0.00"), description="Refund amount to approve")
+    currency: Optional[str] = Field(
+        None,
+        min_length=3,
+        max_length=10,
+        description="Expected invoice currency (e.g. 'USD'); validated against invoice currency",
+    )
     requested_by: Optional[uuid.UUID] = Field(
         None,
         description="Optional requester user_id for separation-of-duties validation",
@@ -90,6 +96,12 @@ class RefundRequest(BaseModel):
     """Payload to execute a refund against an invoice."""
 
     amount: Decimal = Field(..., gt=Decimal("0.00"), description="Refund amount to issue")
+    currency: Optional[str] = Field(
+        None,
+        min_length=3,
+        max_length=10,
+        description="Expected invoice currency (e.g. 'USD'); validated against invoice currency",
+    )
     reason: str = Field(..., min_length=3, max_length=500, description="Business justification for refund")
     idempotency_key: str = Field(
         ...,
@@ -121,3 +133,20 @@ class RefundResponse(BaseModel):
     idempotency_key: str
     audit_log_id: uuid.UUID
     message: str
+
+
+class ReconcileRefundRequest(BaseModel):
+    """Payload to reconcile an uncertain or timed-out refund attempt with the payment provider."""
+
+    idempotency_key: str = Field(..., min_length=8, max_length=128)
+    provider_reference: Optional[str] = Field(None, max_length=128)
+
+
+class PaymentCallbackRequest(BaseModel):
+    """Webhook / payment callback payload from external payment gateway."""
+
+    idempotency_key: str = Field(..., min_length=8, max_length=128)
+    provider_reference: str = Field(..., min_length=4, max_length=128)
+    status: Literal["succeeded", "failed"]
+    amount: Decimal = Field(..., gt=Decimal("0.00"))
+    currency: str = Field(default="USD", min_length=3, max_length=10)
